@@ -22,6 +22,7 @@
 | `office`     | NixOS        | 办公工作站       |
 | `aio`        | NixOS        | 家用AIO          |
 | `moki`       | NixOS        | DN42             |
+| `nixac-mini` | NixOS        | Mac mini 虚拟化   |
 | `studio`     | NixOS        | 个人桌面         |
 | `gala`       | NixOS        | 娱乐机（游戏/视频） |
 | `ali-server` | Home Manager | 云服务器         |

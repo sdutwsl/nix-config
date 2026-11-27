@@ -158,6 +158,10 @@
         host = ./hosts/moki;
         withAgenix = true;
       });
+
+      "nixac-mini" = mkHost {
+        host = ./hosts/nixac-mini;
+      };
     };
 
     homeConfigurations = {
