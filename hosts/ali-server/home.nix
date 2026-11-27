@@ -11,6 +11,11 @@
 
   targets.genericLinux.enable = true;
 
+  programs.fish.interactiveShellInit = ''
+    set -gx XDG_RUNTIME_DIR /run/user/(id -u)
+    set -e DBUS_SESSION_BUS_ADDRESS
+  '';
+
   age = {
     identityPaths = [ "${config.home.homeDirectory}/.ssh/id_rsa" ];
     secretsDir = "${config.home.homeDirectory}/.local/state/agenix";
