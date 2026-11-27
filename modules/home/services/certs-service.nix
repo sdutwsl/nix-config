@@ -12,11 +12,17 @@ let
   certificates = {
     personal-nginx = {
       domain = "www.sdutwsl.cn";
+      extraDomains = [ "sdutwsl.cn" ];
       action = "reload";
     };
     derper = {
       domain = "derper.sdutwsl.cn";
       action = "restart";
+    };
+    derper-nginx = {
+      domain = "derper.sdutwsl.cn";
+      action = "reload";
+      service = "personal-nginx";
     };
     status = {
       domain = "status.sdutwsl.cn";
@@ -57,6 +63,7 @@ let
           --logs-dir ${lib.escapeShellArg "${certDir}/logs"} \
           --cert-name ${certificate.domain} \
           --domain ${certificate.domain} \
+          ${lib.concatMapStrings (domain: "--domain ${domain} ") (certificate.extraDomains or [ ])}\
           --keep-until-expiring
 
         install -d -m 700 ${lib.escapeShellArg stateDir}
