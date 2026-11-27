@@ -16,6 +16,7 @@ let
   statusDomain = "status.sdutwsl.cn";
   resumeDomain = "resume.sdutwsl.cn";
   mcpDomain = "mcp.sdutwsl.cn";
+  derperDomain = "derper.sdutwsl.cn";
   docker = "${pkgs.docker}/bin/docker";
   compose = "${docker} compose --project-name personal-nginx --file ${lib.escapeShellArg "${stackDir}/compose.yaml"}";
   httpConfig = pkgs.writeText "personal-nginx-http.conf" ''
@@ -188,6 +189,20 @@ let
         }
     }
   '';
+  # derper itself listens on :7006; this only gives browsers hitting :443 the right certificate.
+  derperConfig = pkgs.writeText "personal-nginx-derper.conf" ''
+    server {
+        listen 443 ssl;
+        listen [::]:443 ssl;
+        server_name ${derperDomain};
+
+        ssl_certificate /etc/letsencrypt/live/${derperDomain}/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/${derperDomain}/privkey.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+
+        return 302 https://$host:7006$request_uri;
+    }
+  '';
   prepare = pkgs.writeShellApplication {
     name = "prepare-personal-nginx";
     runtimeInputs = [ pkgs.coreutils ];
@@ -224,6 +239,12 @@ let
         install -m 644 ${mcpConfig} ${lib.escapeShellArg "${dataDir}/conf.d/mcp.conf"}
       else
         rm -f ${lib.escapeShellArg "${dataDir}/conf.d/mcp.conf"}
+      fi
+      if [ -s ${lib.escapeShellArg "${certDir}/live/${derperDomain}/fullchain.pem"} ] &&
+         [ -s ${lib.escapeShellArg "${certDir}/live/${derperDomain}/privkey.pem"} ]; then
+        install -m 644 ${derperConfig} ${lib.escapeShellArg "${dataDir}/conf.d/derper.conf"}
+      else
+        rm -f ${lib.escapeShellArg "${dataDir}/conf.d/derper.conf"}
       fi
     '';
   };
