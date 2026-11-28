@@ -39,6 +39,8 @@
 
   services.displayManager.sddm.enable = true;
   services.displayManager.sddm.wayland.enable = true;
+  services.displayManager.sddm.settings.Wayland.CompositorCommand =
+    "${config.services.displayManager.sddm.wayland.compositorCommand} --inputmethod ${pkgs.kdePackages.plasma-keyboard}/bin/plasma-keyboard";
   services.desktopManager.plasma6.enable = true;
 
   services.sunshine = {
@@ -52,11 +54,9 @@
     });
   };
 
-  systemd.user.services.sunshine.enable = false;
   systemd.services.sunshine =
     let
       desktopUnits = [ "display-manager.service" "user@1000.service" ];
-      runtimeDir = "/run/user/1000";
     in
     {
       description = "Sunshine game streaming host";
@@ -64,11 +64,7 @@
       wants = desktopUnits;
       after = desktopUnits;
 
-      environment = {
-        XDG_RUNTIME_DIR = runtimeDir;
-        DBUS_SESSION_BUS_ADDRESS = "unix:path=${runtimeDir}/bus";
-        PULSE_SERVER = "unix:${runtimeDir}/pulse/native";
-      };
+      environment.XDG_RUNTIME_DIR = "/run/user/1000";
 
       # Give SDDM time to present an active DRM output before Sunshine probes it.
       preStart = ''
