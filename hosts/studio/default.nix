@@ -2,7 +2,7 @@
 # your system.  Help is available in the configuration.nix(5) man page
 # and in the NixOS manual (accessible by running ‘nixos-help’).
 
-{ pkgs, ... }:
+{ config, pkgs, ... }:
 {
   imports = [
     ../../profiles/nixos/desktop.nix
@@ -40,6 +40,56 @@
   services.displayManager.sddm.enable = true;
   services.displayManager.sddm.wayland.enable = true;
   services.desktopManager.plasma6.enable = true;
+
+  services.sunshine = {
+    enable = true;
+    autoStart = false;
+    capSysAdmin = true; # Allow DRM/KMS capture on Wayland.
+    openFirewall = true;
+    package = pkgs.sunshine.overrideAttrs (old: {
+      # NVENC loads NVIDIA driver libraries at runtime, even without CUDA support.
+      nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.autoAddDriverRunpath ];
+    });
+  };
+
+  systemd.user.services.sunshine.enable = false;
+  systemd.services.sunshine =
+    let
+      desktopUnits = [ "display-manager.service" "user@1000.service" ];
+      runtimeDir = "/run/user/1000";
+    in
+    {
+      description = "Sunshine game streaming host";
+      wantedBy = [ "graphical.target" ];
+      wants = desktopUnits;
+      after = desktopUnits;
+
+      environment = {
+        XDG_RUNTIME_DIR = runtimeDir;
+        DBUS_SESSION_BUS_ADDRESS = "unix:path=${runtimeDir}/bus";
+        PULSE_SERVER = "unix:${runtimeDir}/pulse/native";
+      };
+
+      # Give SDDM time to present an active DRM output before Sunshine probes it.
+      preStart = ''
+        for attempt in {1..20}; do
+          if [ -n "$(${pkgs.systemd}/bin/loginctl show-seat seat0 -p ActiveSession --value 2>/dev/null)" ] &&
+            ${pkgs.gnugrep}/bin/grep -qsx enabled /sys/class/drm/card*-*/enabled; then
+            break
+          fi
+          sleep 1
+        done
+      '';
+
+      serviceConfig = {
+        User = "wsl";
+        SupplementaryGroups = [ "uinput" ];
+        WorkingDirectory = config.users.users.wsl.home;
+        ExecStart = "${config.security.wrapperDir}/sunshine capture=kms system_tray=disabled";
+        Restart = "on-failure";
+        RestartSec = "5s";
+      };
+    };
 
   # Enable the KDE Plasma Desktop Environment.
   # services.displayManager.sddm.wayland.enable = true;
@@ -94,6 +144,7 @@
   users.users.wsl = {
     isNormalUser = true;
     description = "wsl";
+    linger = true; # Keep the PipeWire sockets available across graphical logins.
     extraGroups = [
       "networkmanager"
       "wheel"
