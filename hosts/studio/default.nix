@@ -48,10 +48,14 @@
     autoStart = false;
     capSysAdmin = true; # Allow DRM/KMS capture on Wayland.
     openFirewall = true;
-    package = pkgs.sunshine.overrideAttrs (old: {
-      # NVENC loads NVIDIA driver libraries at runtime, even without CUDA support.
-      nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.autoAddDriverRunpath ];
-    });
+    # Without CUDA, KMS + NVENC copies every frame through system memory.
+    package = pkgs.sunshine.override { cudaSupport = true; };
+    settings = {
+      capture = "kms";
+      encoder = "nvenc";
+      system_tray = "disabled";
+      csrf_allowed_origins = "https://studio:47990";
+    };
   };
 
   systemd.services.sunshine =
@@ -66,22 +70,12 @@
 
       environment.XDG_RUNTIME_DIR = "/run/user/1000";
 
-      # Give SDDM time to present an active DRM output before Sunshine probes it.
-      preStart = ''
-        for attempt in {1..20}; do
-          if [ -n "$(${pkgs.systemd}/bin/loginctl show-seat seat0 -p ActiveSession --value 2>/dev/null)" ] &&
-            ${pkgs.gnugrep}/bin/grep -qsx enabled /sys/class/drm/card*-*/enabled; then
-            break
-          fi
-          sleep 1
-        done
-      '';
-
       serviceConfig = {
         User = "wsl";
         SupplementaryGroups = [ "uinput" ];
         WorkingDirectory = config.users.users.wsl.home;
-        ExecStart = "${config.security.wrapperDir}/sunshine capture=kms system_tray=disabled";
+        # Reuse the module's command line so services.sunshine.settings applies.
+        ExecStart = config.systemd.user.services.sunshine.serviceConfig.ExecStart;
         Restart = "on-failure";
         RestartSec = "5s";
       };
