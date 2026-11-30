@@ -82,7 +82,6 @@
 
           agents.defaults = {
             model.primary = "deepseek/deepseek-v4-pro";
-            heartbeat.every = "0m";
             thinkingDefault = "off";
             compaction = {
               mode = "safeguard";
