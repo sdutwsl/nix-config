@@ -27,6 +27,7 @@ in
     # (pkgs.writeShellScriptBin "my-hello" ''
     #   echo "Hello, ${config.home.username}!"
     # '')
+    (writeShellScriptBin "deploy-ali-server" "${builtins.readFile ../../scripts/deploy-ali-server.sh}")
     fastfetch
     google-chrome
     firefox

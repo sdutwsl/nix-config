@@ -98,6 +98,7 @@
         "$@"
     '')
     (writeShellScriptBin "adbs" "${builtins.readFile ../../scripts/adbs.sh}")
+    (writeShellScriptBin "deploy-ali-server" "${builtins.readFile ../../scripts/deploy-ali-server.sh}")
     (pkgs.writeScriptBin "hello" ''
       #!${pkgs.python3}/bin/python3
       print("Hello, World!")
