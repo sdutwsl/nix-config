@@ -1,7 +1,7 @@
 { lib, pkgs, ... }:
 
 {
-  home.stateVersion = lib.mkForce "26.05";
+  home.stateVersion = lib.mkForce "26.11";
 
   # The home.packages option allows you to install Nix packages into your
   # environment.

@@ -3,7 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.11";
 
     nixpkgs-2511.url = "github:NixOS/nixpkgs/nixos-25.11";
 
@@ -41,7 +41,8 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     home-manager-stable = {
-      url = "github:nix-community/home-manager/release-26.05";
+      # 26.11 snapshot; switch to release-26.11 once that branch exists.
+      url = "github:nix-community/home-manager/5f5abf5eb8de62d954232f3797b5bf4505656b91";
       inputs.nixpkgs.follows = "nixpkgs-stable";
     };
 
@@ -159,9 +160,9 @@
         withAgenix = true;
       });
 
-      "nixac-mini" = mkHost {
+      "nixac-mini" = mkHost (stable // {
         host = ./hosts/nixac-mini;
-      };
+      });
     };
 
     homeConfigurations = {
