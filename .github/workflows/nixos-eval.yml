@@ -1,0 +1,67 @@
+name: Evaluate NixOS configurations
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          enable_kvm: false
+          github_access_token: ${{ github.token }}
+
+      - name: Evaluate each NixOS host and Home Manager configuration
+        shell: bash
+        env:
+          NIX_INPUTS_TOKEN: ${{ secrets.NIX_INPUTS_TOKEN }}
+        run: |
+          if [[ -z "${NIX_INPUTS_TOKEN}" ]]; then
+            echo "::error::Set NIX_INPUTS_TOKEN to a read-only token for the private flake inputs."
+            exit 1
+          fi
+
+          # Nix fetches git+ssh inputs with git, so this rewrites them to
+          # token-authenticated HTTPS.
+          git config --global \
+            "url.https://x-access-token:${NIX_INPUTS_TOKEN}@github.com/.insteadOf" \
+            "ssh://git@github.com/"
+          unset NIX_INPUTS_TOKEN
+
+          # Evaluation traces can contain values from private flake inputs.
+          if ! hosts_json=$(nix eval --no-update-lock-file --json .#nixosConfigurations --apply builtins.attrNames 2>/dev/null); then
+            echo "::error::Unable to list NixOS hosts. Check flake.lock and NIX_INPUTS_TOKEN access to the private inputs."
+            exit 1
+          fi
+          hosts=$(jq -er '.[]' <<< "$hosts_json")
+
+          # wsl@harmony depends on the local-only nix-ohos checkout.
+          if ! homes_json=$(nix eval --no-update-lock-file --json .#homeConfigurations --apply 'cs: builtins.filter (n: n != "wsl@harmony") (builtins.attrNames cs)' 2>/dev/null); then
+            echo "::error::Unable to list Home Manager configurations."
+            exit 1
+          fi
+          homes=$(jq -er '.[]' <<< "$homes_json")
+
+          status=0
+          check() {
+            if nix eval --no-update-lock-file --raw "$2" >/dev/null 2>&1; then
+              printf '%s passed\n' "$1"
+            else
+              printf '::error::%s failed to evaluate. Run nix eval --show-trace %s locally.\n' "$1" "$2"
+              status=1
+            fi
+          }
+          while IFS= read -r host; do
+            check "$host" ".#nixosConfigurations.\"$host\".config.system.build.toplevel.drvPath"
+          done <<< "$hosts"
+          while IFS= read -r home; do
+            check "$home" ".#homeConfigurations.\"$home\".activationPackage.drvPath"
+          done <<< "$homes"
+          exit "$status"
