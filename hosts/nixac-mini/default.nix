@@ -27,7 +27,6 @@
     "net.ipv4.conf.all.forwarding" = true;
   };
 
-  # 老机器跑 VM 时保持 CPU 性能。
   powerManagement.cpuFreqGovernor = "performance";
 
   networking.hostName = "nixac-mini"; # Define your hostname.
@@ -73,7 +72,6 @@
       "networkmanager"
       "wheel"
       "docker"
-      "libvirtd"
     ];
     packages = with pkgs; [ ];
   };
@@ -99,8 +97,6 @@
       "https://dockerproxy.link"
     ];
   };
-
-  virtualisation.libvirtd.enable = true;
 
   # tailscale
   services.tailscale.enable = true;
