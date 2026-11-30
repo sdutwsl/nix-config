@@ -20,6 +20,10 @@
   boot.loader.systemd-boot.enable = true;
   boot.loader.efi.canTouchEfiVariables = true;
   boot.kernel.sysctl = {
+    "kernel.panic" = 10;
+    "kernel.panic_on_oops" = 1;
+    "kernel.hardlockup_panic" = 1;
+    "kernel.softlockup_panic" = 1;
     "net.ipv4.conf.all.forwarding" = true;
   };
 
