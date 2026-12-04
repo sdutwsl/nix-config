@@ -1,16 +1,25 @@
-{ pkgs, ... }:
+{ lib, pkgs, ... }:
 let
-  font851 = pkgs.stdenv.mkDerivation {
-    pname = "851tegakizatsu";
-    version = "2";
-    src = ../../../assets/fonts;
-    installPhase = ''
-      mkdir -p $out/share/fonts/truetype
-      cp *.ttf $out/share/fonts/truetype/
-    '';
-  };
+  harmonyosSans = pkgs.runCommand "harmonyos-sans-1.0" {
+    nativeBuildInputs = [ pkgs.unzip ];
+    src = pkgs.fetchurl {
+      url = "https://developer.huawei.com/images/download/general/HarmonyOS-Sans.zip";
+      hash = "sha256-+wLIbjWM2arY1N+pV+5QI4Hn7i6USZqRM63UMkts5po=";
+    };
+    meta.license = lib.licenses.unfree;
+  } ''
+    mkdir -p "$out/share/fonts/truetype"
+    unzip -q "$src" 'HarmonyOS Sans/*/*.ttf' 'HarmonyOS Sans/*/LICENSE.txt' \
+      -d "$out/share/fonts/truetype"
+  '';
 in
 {
+  fonts.packages = [ harmonyosSans ];
+  fonts.fontconfig.aliases.sans-serif = {
+    binding = "weak";
+    prefer = [ "HarmonyOS Sans SC" ];
+  };
+
   stylix = {
     enable = true;
     image = ../../../assets/wallpapers/black.png;
@@ -37,8 +46,6 @@ in
     };
     polarity = "dark";
     fonts = {
-      serif = { name = "851tegakizatsu"; package = font851; };
-      sansSerif = { name = "851tegakizatsu"; package = font851; };
       monospace = { name = "JetBrainsMono Nerd Font"; package = pkgs.nerd-fonts.jetbrains-mono; };
       emoji = { name = "Noto Color Emoji"; package = pkgs.noto-fonts-color-emoji; };
       sizes = { applications = 10; terminal = 10; desktop = 10; popups = 10; };
