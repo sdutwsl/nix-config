@@ -48,6 +48,12 @@ routing {
   l4proto(udp) && dport(443) -> block
   domain(googleapis.cn) -> proxy
   domain(suffix: gamerfusiontech.com, suffix: listdl.com, suffix: biligame.net) -> direct
+  # Game servers whose WAFs reject the proxy exit IP (hololive Dreams answered gRPC with a Cloud Armor 403, ERR-G0007)
+  domain(suffix: game-hololive-dreams.com, suffix: review-game-hololive-dreams.com) -> direct
+  # Project SEKAI (JP): pjsekai.sega.jp, *.sekai.colorfulpalette.org
+  domain(geosite:projectsekai) -> direct
+  # BanG Dream! Our Notes (Bilibili global): game servers are *-sirius.gamerfusiontech.com above; site and downloads on biligames.com
+  domain(suffix: biligames.com) -> direct
   dip(geoip:cn) -> direct
   domain(geosite:cn) -> direct
   domain(bitbucket.org, api.bitbucket.org, bitbucket.io, bb-inf.net) -> direct
