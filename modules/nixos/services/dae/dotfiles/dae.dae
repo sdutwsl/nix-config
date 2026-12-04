@@ -39,25 +39,50 @@ dns {
 routing {
   dport(22) -> must_direct
   pname(proxy-process) -> must_direct
-  # cloudflared dials the edge by IP with a fake SNI (h2.cftunnel.com); domain++ would re-dial that name via the proxy and fail
+
+  # Cloudflare Tunnel
   pname(cloudflared) -> must_direct
+
+  # BitTorrent
   pname(qbittorrent-nox, qbittorrent) -> must_direct
-  # Proxied STUN/disco makes tailscaled advertise the proxy's IP as an endpoint and breaks direct paths
+
+  # Tailscale
   pname(tailscaled) -> must_direct
+
+  # Private networks
   dip(geoip:private) -> direct
+
+  # hololive Dreams
+  domain(suffix: game-hololive-dreams.com, suffix: hololive-dreams.com, suffix: review-game-hololive-dreams.com) -> direct
+
+  # Project SEKAI (JP)
+  domain(suffix: sekai.colorfulpalette.org, suffix: pjsekai.sega.jp) -> direct
+
+  # Block QUIC for remaining traffic
   l4proto(udp) && dport(443) -> block
+
+  # Google APIs
   domain(googleapis.cn) -> proxy
+
+  # Domestic game services
   domain(suffix: gamerfusiontech.com, suffix: listdl.com, suffix: biligame.net) -> direct
-  # Game servers whose WAFs reject the proxy exit IP (hololive Dreams answered gRPC with a Cloud Armor 403, ERR-G0007)
-  domain(suffix: game-hololive-dreams.com, suffix: review-game-hololive-dreams.com) -> direct
-  # Project SEKAI (JP): pjsekai.sega.jp, *.sekai.colorfulpalette.org
+
+  # Additional Project SEKAI domains
   domain(geosite:projectsekai) -> direct
+
   # BanG Dream! Our Notes (Bilibili global): game servers are *-sirius.gamerfusiontech.com above; site and downloads on biligames.com
   domain(suffix: biligames.com) -> direct
+
+  # Mainland China
   dip(geoip:cn) -> direct
   domain(geosite:cn) -> direct
+
+  # Bitbucket
   domain(bitbucket.org, api.bitbucket.org, bitbucket.io, bb-inf.net) -> direct
+
+  # Custom direct domains
   domain(liangxin.xyz) -> direct
   domain(suffix: tutunode.com) -> direct
+
   fallback: proxy
 }
