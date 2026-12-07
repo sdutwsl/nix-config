@@ -24,7 +24,7 @@ in
       ];
 
       ExecStart =
-        "${pkgs.pywal}/bin/wal -q -n -i ${wallpaper}";
+        "${pkgs.pywal}/bin/wal -q -n -b #192020 --contrast 4.5 --cols16 darken -i ${wallpaper}";
     };
 
     Install.WantedBy = [
