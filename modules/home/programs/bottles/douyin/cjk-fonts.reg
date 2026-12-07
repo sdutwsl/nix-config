@@ -1,0 +1,12 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Wine\Fonts\Replacements]
+"MS Shell Dlg"="HarmonyOS Sans SC"
+"Microsoft YaHei"="HarmonyOS Sans SC"
+"Microsoft YaHei UI"="HarmonyOS Sans SC"
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes]
+"MS Shell Dlg"="HarmonyOS Sans SC"
+"MS Shell Dlg 2"="HarmonyOS Sans SC"
+"Microsoft YaHei"="HarmonyOS Sans SC"
+"Microsoft YaHei UI"="HarmonyOS Sans SC"

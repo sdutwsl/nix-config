@@ -132,6 +132,7 @@
     ../../profiles/home/development.nix
     ../../modules/home/programs/qq.nix
     ../../modules/home/programs/distrobox
+    ../../modules/home/programs/bottles
     ../../modules/home/desktop/plasma
     ../../modules/home/desktop/plasma/no-auto-sleep.nix
     ../../modules/home/desktop/quickshell
