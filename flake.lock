@@ -94,11 +94,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1796336358,
-        "narHash": "sha256-A4+6BuvfaNtR/HvXiUt99Wi8GPffzp+V2Ajd0xh6DcU=",
+        "lastModified": 1796350529,
+        "narHash": "sha256-rGiD0Lyd9Dz0i4QA7dnSLcOQ1aNuugSffBTJvZ946QU=",
         "owner": "sadjow",
         "repo": "codex-cli-nix",
-        "rev": "0e14fdd97f34c48175c7ec34dc8fb3e9744f2398",
+        "rev": "36c2183cc060813fdd4259c8e7f536fef929ae1b",
         "type": "github"
       },
       "original": {
@@ -393,11 +393,11 @@
         "nixpkgs": "nixpkgs_2"
       },
       "locked": {
-        "lastModified": 1796324476,
-        "narHash": "sha256-gOhfV/cttHbSAfHn+LRhYUX1FF5BD87TSJNYjFG6XGI=",
+        "lastModified": 1796407268,
+        "narHash": "sha256-KtIrpwLZHBZAEb4ledtpK2p/pwIhHh7RYbkg4e4+sqs=",
         "owner": "ryoppippi",
         "repo": "nix-claude-code",
-        "rev": "33eef134b7d97d353818f8c83ccf2ad04c1246e0",
+        "rev": "e49d9b4d6b48217ee087c7bb665035c4bf3143c0",
         "type": "github"
       },
       "original": {
@@ -448,11 +448,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1796052521,
-        "narHash": "sha256-bUJQB423DC26pCIu4+DcBunRJwoyz7GZxKD/k/NKUjg=",
+        "lastModified": 1796090349,
+        "narHash": "sha256-5srci57zsJ5GoJXaLjCpxTUI/D8FJTt+uDCcC4gMcC0=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "19160084b0cc42000496021458929aa1b5c34f81",
+        "rev": "478c8314389ef60a6286b825d8ab363ab62f73bd",
         "type": "github"
       },
       "original": {
@@ -685,11 +685,11 @@
     "quickshell-config": {
       "flake": false,
       "locked": {
-        "lastModified": 1793861108,
-        "narHash": "sha256-PLdmLGTei7HQlOK+4wapAGMjl5bq4u35hEHDDQERSKU=",
+        "lastModified": 1796612488,
+        "narHash": "sha256-PISmGpGeEcoopV5MvW8m6ElLKyihEdBhdmSdyFJfOnc=",
         "ref": "refs/heads/main",
-        "rev": "ec519e5b7ecba63f012d052a0a5f3f1bef7a7a1e",
-        "revCount": 107,
+        "rev": "be3b124e5ce6efdc38b4f9c029319a7df5221bf0",
+        "revCount": 109,
         "type": "git",
         "url": "ssh://git@github.com/sdutwsl/quickshell.git"
       },
