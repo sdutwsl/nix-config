@@ -1,0 +1,17 @@
+-Dauto_features=disabled
+-Dplatforms=x11,wayland
+-Dllvm=disabled
+-Dxmlconfig=disabled
+-Dbuild-tests=false
+-Dgallium-rusticl=false
+-Dvulkan-drivers=freedreno
+-Dfreedreno-kmds=msm,kgsl
+-Dgallium-drivers=zink,softpipe
+-Dopengl=true
+-Dgles1=enabled
+-Dgles2=enabled
+-Dglx=dri
+-Degl=enabled
+-Dgbm=enabled
+-Dglvnd=enabled
+-Dgallium-va=disabled

@@ -1,0 +1,1 @@
+{ version = "26.3.1"; sha256 = "4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961"; protocols = { version = "1.49"; sha256 = "ec4c8f74942d6dff7ace8b4ce4764f0ef9ff618a935d974ea77edee2ad240b14"; }; }

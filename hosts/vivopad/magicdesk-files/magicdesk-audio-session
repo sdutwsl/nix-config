@@ -1,0 +1,153 @@
+#!/bin/bash
+set -euo pipefail
+loop_config() {
+    # PI futex owner TIDs cannot represent Shroot's logical PID namespace.
+    # Keep a dedicated data loop, using ordinary mutexes and native scheduling.
+    cat <<'LOOP_CONFIG'
+context.properties = {
+    context.data-loops = [
+        { thread.name = data-loop.0 loop.prio-inherit = false }
+    ]
+}
+LOOP_CONFIG
+}
+if [[ ${1:-} == --print-loop-config ]]; then
+    loop_config
+    exit
+fi
+if [[ ${1:-} == --ready ]]; then
+    printf '%s\n' "$2" >&3
+    exit
+fi
+[[ $# != 0 ]] || { echo 'Expected desktop command.' >&2; exit 2; }
+[[ -n ${MAGICDESK_AUDIO_PULSE:-} ]] || exec "$@"
+[[ ${MAGICDESK_AUDIO_SESSION:-} != active ]] || exec "$@"
+# Native scheduling remains available; this session does not provide RTKit.
+export DISABLE_RTKIT=1
+host=$MAGICDESK_AUDIO_PULSE
+[[ $host == /* && $host != *$'\n'* && $host != *$'\r'* ]] || {
+    echo 'Invalid Android audio endpoint.' >&2; exit 2;
+}
+work=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/magicdesk-audio.XXXXXXXX")
+children=()
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    # EVENT_WAIT: release clients before their server; wait owns only our child processes.
+    for (( i=${#children[@]}-1; i>=0; i-- )); do
+        kill "${children[i]}" 2>/dev/null || :
+        wait "${children[i]}" 2>/dev/null || :
+    done
+    rm -rf -- "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$work/config/pipewire.conf.d" "$work/config/pipewire-pulse.conf.d" "$work/wp/wireplumber.conf.d"
+cp /usr/share/pipewire/pipewire.conf /usr/share/pipewire/pipewire-pulse.conf "$work/config/"
+cp /usr/share/wireplumber/wireplumber.conf "$work/wp/"
+for config in pipewire.conf pipewire-pulse.conf; do
+    loop_config > "$work/config/$config.d/90-magicdesk-loop.conf"
+done
+loop_config > "$work/wp/wireplumber.conf.d/90-magicdesk-loop.conf"
+if [[ -d /usr/share/wireplumber/main.lua.d ]]; then
+    # WirePlumber 0.4 (Ubuntu 24.04) uses Lua configuration, not feature profiles.
+    for part in main.lua.d policy.lua.d bluetooth.lua.d common; do
+        # Private editable configuration needs links/content, not package owners.
+        cp -R -P "/usr/share/wireplumber/$part" "$work/wp/"
+    done
+    cat > "$work/wp/main.lua.d/80-magicdesk.lua" <<'LUA'
+alsa_monitor.enabled = false
+v4l2_monitor.enabled = false
+libcamera_monitor.enabled = false
+LUA
+    cat > "$work/wp/bluetooth.lua.d/80-magicdesk.lua" <<'LUA'
+bluez_monitor.enabled = false
+bluez_midi_monitor.enabled = false
+LUA
+fi
+host=unix:${host//\\/\\\\}
+host=${host//\"/\\\"}
+cat > "$work/config/pipewire.conf.d/90-magicdesk.conf" <<CONFIG
+# The guest graph has no hardware clock or guaranteed real-time scheduling.
+# Keep a bounded scheduling budget even when a client requests a tiny quantum.
+context.properties = { default.clock.rate = 48000 default.clock.min-quantum = 1024 mem.allow-mlock = false }
+context.exec = [ { path = /usr/local/bin/magicdesk-audio-session args = "--ready core" } ]
+CONFIG
+# Keep the remote tunnel in a client context, not a core-to-itself connection.
+cat > "$work/config/pipewire-pulse.conf.d/90-magicdesk.conf" <<CONFIG
+pulse.properties = { pulse.min.req = 1024/48000 pulse.min.quantum = 1024/48000 }
+context.modules = [
+  { name = libpipewire-module-pulse-tunnel args = {
+      tunnel.mode = sink
+      pulse.server.address = "$host"
+      pulse.latency = 60
+      audio.rate = 48000
+      audio.channels = 2
+      audio.position = [ FL FR ]
+      stream.props = {
+        node.name = magicdesk.android
+        node.description = "Android audio"
+        # This is the guest's output device, not an internal routing node.
+        node.virtual = false
+      }
+  } }
+]
+context.exec = [ { path = /usr/local/bin/magicdesk-audio-session args = "--ready pulse" } ]
+CONFIG
+cat > "$work/wp/wireplumber.conf.d/90-magicdesk.conf" <<'CONFIG'
+wireplumber.profiles = {
+  main = {
+    monitor.alsa = disabled monitor.alsa-midi = disabled
+    monitor.bluez = disabled monitor.bluez-midi = disabled
+    monitor.v4l2 = disabled monitor.libcamera = disabled
+  }
+}
+CONFIG
+export PIPEWIRE_RUNTIME_DIR=$work PULSE_RUNTIME_PATH=$work/pulse
+export PIPEWIRE_REMOTE=pipewire-0 PULSE_SERVER=unix:$work/pulse/native
+export MAGICDESK_AUDIO_SESSION=active
+mkfifo "$work/ready"
+exec 3<>"$work/ready"
+PIPEWIRE_CONFIG_DIR=$work/config pipewire &
+children+=("$!")
+# EVENT_WAIT: PipeWire context.exec startup receipt; expiry tears down this session.
+read -r -t 15 receipt <&3 && [[ $receipt == core ]] || {
+    echo 'Guest PipeWire startup failed.' >&2; exit 1;
+}
+WIREPLUMBER_CONFIG_DIR=$work/wp wireplumber 3>&- &
+children+=("$!")
+PIPEWIRE_CONFIG_DIR=$work/config pipewire-pulse &
+children+=("$!")
+# EVENT_WAIT: Pulse protocol server initialization, not a fixed startup delay.
+read -r -t 15 receipt <&3 && [[ $receipt == pulse ]] || {
+    echo 'Guest Pulse compatibility startup failed.' >&2; exit 1;
+}
+# EVENT_WAIT: the policy manager publishes both output ports; expiry rejects startup.
+# A listening server alone does not mean that its sink has been configured.
+exec 4< <(pw-link --input --monitor 3>&-)
+monitor=$!
+children+=("$monitor")
+left=0 right=0 deadline=$((SECONDS + 15))
+while (( !left || !right )); do
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) && IFS= read -r -t "$remaining" port <&4 || {
+        echo 'Guest Android audio sink was not configured.' >&2; exit 1;
+    }
+    case $port in
+        *magicdesk.android:*_FL) left=1 ;;
+        *magicdesk.android:*_FR) right=1 ;;
+    esac
+done
+exec 4<&-
+kill "$monitor" 2>/dev/null || :
+wait "$monitor" 2>/dev/null || :
+unset 'children[-1]'
+"$@" <&0 3>&- &
+children+=("$!")
+# EVENT_WAIT: desktop command lifetime; signal traps stop all owned audio services.
+status=0
+wait "${children[-1]}" || status=$?
+unset 'children[-1]'
+exit "$status"

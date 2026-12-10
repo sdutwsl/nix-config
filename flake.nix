@@ -163,6 +163,11 @@
       "nixac-mini" = mkHost (stable // {
         host = ./hosts/nixac-mini;
       });
+
+      vivopad = stable.nixpkgs.lib.nixosSystem {
+        system = "aarch64-linux";
+        modules = [ ./hosts/vivopad ];
+      };
     };
 
     homeConfigurations = {

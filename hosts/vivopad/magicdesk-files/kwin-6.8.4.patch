@@ -1,0 +1,1065 @@
+--- a/autotests/integration/drm_test.cpp
++++ b/autotests/integration/drm_test.cpp
+@@ -229,7 +229,7 @@ public:
+     explicit DmabufWindow(std::function<void(Test::XdgToplevel *toplevel)> setup = [](Test::XdgToplevel *toplevel) { })
+         : m_surface(Test::createSurface())
+         , m_shellSurface(Test::createXdgToplevelSurface(m_surface.get(), setup))
+-        , m_device(GpuManager::self()->compatibleRenderDevice(Test::linuxDmabuf()->mainDevice()))
++        , m_device(GpuManager::self()->compatibleRenderDevice(Test::linuxDmabuf()->mainDevice().value()))
+         , m_surfaceFeedback(Test::linuxDmabuf()->getSurfaceFeedback(*m_surface))
+     {
+         connect(m_surfaceFeedback.get(), &WaylandClient::LinuxDmabufFeedbackV1::changed, this, &DmabufWindow::reactToDmabufFeedback);
+--- a/src/backends/wayland/CMakeLists.txt
++++ b/src/backends/wayland/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ target_sources(kwin PRIVATE
++    dmaheapgraphicsbufferallocator.cpp
+     color_manager.cpp
+     wayland_backend.cpp
+     wayland_display.cpp
+--- /dev/null
++++ b/src/backends/wayland/dmaheapgraphicsbufferallocator.cpp
+@@ -0,0 +1,80 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "dmaheapgraphicsbufferallocator.h"
++#include "core/graphicsbuffer.h"
++
++#include <drm_fourcc.h>
++#include <fcntl.h>
++#include <limits>
++#include <linux/dma-heap.h>
++#include <sys/ioctl.h>
++
++namespace KWin::Wayland
++{
++
++class DmaHeapGraphicsBuffer : public GraphicsBuffer
++{
++public:
++    explicit DmaHeapGraphicsBuffer(DmaBufAttributes &&attributes)
++        : m_attributes(std::move(attributes))
++    {
++    }
++
++    QSize size() const override { return {m_attributes.width, m_attributes.height}; }
++    bool hasAlphaChannel() const override { return alphaChannelFromDrmFormat(m_attributes.format); }
++    const DmaBufAttributes *dmabufAttributes() const override { return &m_attributes; }
++    uint32_t format() const override { return m_attributes.format; }
++    uint64_t modifier() const override { return m_attributes.modifier; }
++    uint32_t pitch() const override { return m_attributes.pitch[0]; }
++
++private:
++    DmaBufAttributes m_attributes;
++};
++
++DmaHeapGraphicsBufferAllocator::DmaHeapGraphicsBufferAllocator()
++    : m_heap(open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC))
++{
++}
++
++bool DmaHeapGraphicsBufferAllocator::isValid() const
++{
++    return m_heap.isValid();
++}
++
++GraphicsBuffer *DmaHeapGraphicsBufferAllocator::allocate(const GraphicsBufferOptions &options)
++{
++    if (!isValid() || options.software || options.size.isEmpty()
++        || !options.modifiers.contains(DRM_FORMAT_MOD_LINEAR)) {
++        return nullptr;
++    }
++    switch (options.format) {
++    case DRM_FORMAT_XRGB8888:
++    case DRM_FORMAT_ARGB8888:
++    case DRM_FORMAT_XBGR8888:
++    case DRM_FORMAT_ABGR8888:
++        break;
++    default:
++        return nullptr;
++    }
++    const uint64_t stride = (uint64_t(options.size.width()) * 4 + 255) & ~uint64_t(255);
++    const uint64_t length = stride * options.size.height();
++    if (stride > std::numeric_limits<uint32_t>::max() || length > std::numeric_limits<int32_t>::max()) {
++        return nullptr;
++    }
++    dma_heap_allocation_data allocation{};
++    allocation.len = length;
++    allocation.fd_flags = O_RDWR | O_CLOEXEC;
++    if (ioctl(m_heap.get(), DMA_HEAP_IOCTL_ALLOC, &allocation) < 0) {
++        return nullptr;
++    }
++    DmaBufAttributes attributes{};
++    attributes.width = options.size.width();
++    attributes.height = options.size.height();
++    attributes.format = options.format;
++    attributes.modifier = DRM_FORMAT_MOD_LINEAR;
++    attributes.planeCount = 1;
++    attributes.fd[0] = FileDescriptor(allocation.fd);
++    attributes.pitch[0] = stride;
++    return new DmaHeapGraphicsBuffer(std::move(attributes));
++}
++
++}
+--- /dev/null
++++ b/src/backends/wayland/dmaheapgraphicsbufferallocator.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#pragma once
++
++#include "core/graphicsbufferallocator.h"
++#include "utils/filedescriptor.h"
++
++namespace KWin::Wayland
++{
++
++class DmaHeapGraphicsBufferAllocator : public GraphicsBufferAllocator
++{
++public:
++    DmaHeapGraphicsBufferAllocator();
++    bool isValid() const;
++    GraphicsBuffer *allocate(const GraphicsBufferOptions &options) override;
++
++private:
++    FileDescriptor m_heap;
++};
++
++}
+--- a/src/backends/wayland/wayland_backend.cpp
++++ b/src/backends/wayland/wayland_backend.cpp
+@@ -8,6 +8,8 @@
+     SPDX-License-Identifier: GPL-2.0-or-later
+ */
+ #include "wayland_backend.h"
++#include "dmaheapgraphicsbufferallocator.h"
++#include "opengl/egldisplay.h"
+ #include "compositor.h"
+ #include "core/drmdevice.h"
+ #include "core/gpumanager.h"
+@@ -18,6 +20,11 @@
+ #include "wayland_egl_backend.h"
+ #include "wayland_logging.h"
+ #include "wayland_output.h"
++#include "wayland/pointer.h"
++#include "wayland/pointerconstraints_v1.h"
++#include "wayland/seat.h"
++#include "wayland/surface.h"
++#include "wayland_server.h"
+
+ #include <KWayland/Client/keyboard.h>
+ #include <KWayland/Client/pointer.h>
+@@ -87,10 +94,21 @@ WaylandInputDevice::WaylandInputDevice(KWayland::Client::Pointer *pointer, Wayla
+     : m_seat(seat)
+     , m_pointer(pointer)
+ {
+-    connect(pointer, &Pointer::entered, this, [this](quint32 serial, const QPointF &relativeToSurface) {
++    const auto position = [this](WaylandOutput *output, const QPointF &relativeToSurface) {
++        const auto subsurface = m_seat->backend()->findSubSurface(m_pointer->enteredSurface());
++        const QPointF inPanel = relativeToSurface + (subsurface ? subsurface->position() : QPoint());
++        // Match the scaled, rotated surface in WaylandOutput::present for both events.
++        const QSizeF panelSize = QSize(std::round(output->modeSize().width() / output->scale()),
++                                       std::round(output->modeSize().height() / output->scale()));
++        return output->position() + output->transform().inverted().map(inPanel, panelSize);
++    };
++    connect(pointer, &Pointer::entered, this, [this, position](quint32 serial, const QPointF &relativeToSurface) {
+         WaylandOutput *output = m_seat->backend()->findOutput(m_pointer->enteredSurface());
+         Q_ASSERT(output);
+         output->cursor()->setPointer(m_pointer.get());
++        const auto timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
++            std::chrono::steady_clock::now().time_since_epoch());
++        Q_EMIT pointerMotionAbsolute(position(output, relativeToSurface), timestamp, this);
+     });
+     connect(pointer, &Pointer::left, this, [this]() {
+         // wl_pointer.leave carries the wl_surface, but KWayland::Client::Pointer::left does not.
+@@ -102,21 +120,10 @@ WaylandInputDevice::WaylandInputDevice(KWayland::Client::Pointer *pointer, Wayla
+             }
+         }
+     });
+-    connect(pointer, &Pointer::motion, this, [this](const QPointF &relativeToSurface, quint32 time) {
++    connect(pointer, &Pointer::motion, this, [this, position](const QPointF &relativeToSurface, quint32 time) {
+         WaylandOutput *output = m_seat->backend()->findOutput(m_pointer->enteredSurface());
+         Q_ASSERT(output);
+-        const auto subsurface = m_seat->backend()->findSubSurface(m_pointer->enteredSurface());
+-        // A position in the host window is in the coordinates the panel is driven in, while
+-        // the compositor works in the picture as the user sees it. On a rotated display those
+-        // are not the same, so the position has to be turned back.
+-        const QPointF inPanel = relativeToSurface + (subsurface ? subsurface->position() : QPoint());
+-        // Exactly the size the surface is given in WaylandOutput::present(), rounding and all -
+-        // turning a position needs the bounds it was expressed in, and being off by the
+-        // rounding here shifts the pointer by a little more the further it travels.
+-        const QSizeF panelSize = QSize(std::round(output->modeSize().width() / output->scale()),
+-                                       std::round(output->modeSize().height() / output->scale()));
+-        const QPointF absolutePos = output->position() + output->transform().inverted().map(inPanel, panelSize);
+-        Q_EMIT pointerMotionAbsolute(absolutePos, std::chrono::milliseconds(time), this);
++        Q_EMIT pointerMotionAbsolute(position(output, relativeToSurface), std::chrono::milliseconds(time), this);
+     });
+     connect(pointer, &Pointer::buttonStateChanged, this, [this](quint32 serial, quint32 time, quint32 button, Pointer::ButtonState nativeState) {
+         PointerButtonState state;
+@@ -203,22 +210,22 @@ WaylandInputDevice::WaylandInputDevice(KWayland::Client::Touch *touch, WaylandSe
+     connect(touch, &Touch::frameEnded, this, [this]() {
+         Q_EMIT touchFrame(this);
+     });
+-    connect(touch, &Touch::sequenceStarted, this, [this](TouchPoint *tp) {
++    connect(touch, &Touch::sequenceStarted, this, [this](KWayland::Client::TouchPoint *tp) {
+         auto o = m_seat->backend()->findOutput(tp->surface());
+         Q_ASSERT(o);
+         const QPointF position = o->position() + tp->position();
+         Q_EMIT touchDown(tp->id(), position, std::chrono::milliseconds(tp->time()), this);
+     });
+-    connect(touch, &Touch::pointAdded, this, [this](TouchPoint *tp) {
++    connect(touch, &Touch::pointAdded, this, [this](KWayland::Client::TouchPoint *tp) {
+         auto o = m_seat->backend()->findOutput(tp->surface());
+         Q_ASSERT(o);
+         const QPointF position = o->position() + tp->position();
+         Q_EMIT touchDown(tp->id(), position, std::chrono::milliseconds(tp->time()), this);
+     });
+-    connect(touch, &Touch::pointRemoved, this, [this](TouchPoint *tp) {
++    connect(touch, &Touch::pointRemoved, this, [this](KWayland::Client::TouchPoint *tp) {
+         Q_EMIT touchUp(tp->id(), std::chrono::milliseconds(tp->time()), this);
+     });
+-    connect(touch, &Touch::pointMoved, this, [this](TouchPoint *tp) {
++    connect(touch, &Touch::pointMoved, this, [this](KWayland::Client::TouchPoint *tp) {
+         auto o = m_seat->backend()->findOutput(tp->surface());
+         Q_ASSERT(o);
+         const QPointF position = o->position() + tp->position();
+@@ -313,6 +320,9 @@ void WaylandInputBackend::initialize()
+
+     connect(seat, &WaylandSeat::deviceAdded, this, &InputBackend::deviceAdded);
+     connect(seat, &WaylandSeat::deviceRemoved, this, &InputBackend::deviceRemoved);
++    connect(waylandServer()->seat()->pointer(), &PointerInterface::focusedSurfaceChanged,
++            m_backend, &WaylandBackend::watchPointerConstraints);
++    m_backend->watchPointerConstraints();
+ }
+
+ WaylandSeat::WaylandSeat(KWayland::Client::Seat *nativeSeat, WaylandBackend *backend)
+@@ -434,6 +444,10 @@ WaylandBackend::~WaylandBackend()
+     m_buffers.clear();
+
+     m_seat.reset();
++    if (m_ownsRenderDevice) {
++        // eglTerminate must run while its native wl_display still exists.
++        GpuManager::self()->removeDevice(m_renderDevice);
++    }
+     m_display.reset();
+     qCDebug(KWIN_WAYLAND_BACKEND) << "Destroyed Wayland display";
+ }
+@@ -446,7 +460,21 @@ bool WaylandBackend::initialize()
+     }
+
+     if (WaylandClient::LinuxDmabufV1 *dmabuf = m_display->linuxDmabuf()) {
+-        m_renderDevice = GpuManager::self()->compatibleRenderDevice(dmabuf->mainDevice());
++        if (const auto id = dmabuf->mainDevice()) {
++            m_renderDevice = GpuManager::self()->compatibleRenderDevice(*id);
++        } else if (!dmabuf->formats().isEmpty() && epoxy_has_egl_extension(EGL_NO_DISPLAY, "EGL_EXT_platform_base")
++                   && epoxy_has_egl_extension(EGL_NO_DISPLAY, "EGL_KHR_platform_wayland")) {
++            auto allocator = std::make_unique<DmaHeapGraphicsBufferAllocator>();
++            auto display = EglDisplay::create(eglGetPlatformDisplayEXT(EGL_PLATFORM_WAYLAND_KHR, m_display->nativeDisplay(), nullptr), nullptr);
++            if (allocator->isValid() && display && (display->supportsNativeFence() || display->isSoftwareRenderer())
++                && display->hasExtension(QByteArrayLiteral("EGL_EXT_image_dma_buf_import_modifiers"))) {
++                display->setDmaBufSyncRequired(true);
++                auto device = std::make_unique<RenderDevice>(std::move(allocator), std::move(display));
++                m_renderDevice = device.get();
++                m_ownsRenderDevice = true;
++                GpuManager::self()->addDevice(std::move(device));
++            }
++        }
+     }
+
+     createOutputs();
+@@ -585,10 +613,50 @@ bool WaylandBackend::supportsPointerLock()
+
+ void WaylandBackend::togglePointerLock()
+ {
+-    if (!supportsPointerLock()) {
++    m_automaticPointerLock = false;
++    setPointerLock(!m_pointerLockRequested);
++}
++
++void WaylandBackend::watchPointerConstraints()
++{
++    disconnect(m_surfaceConstraintsConnection);
++    disconnect(m_clientLockConnection);
++    if (auto surface = waylandServer()->seat()->focusedPointerSurface()) {
++        m_surfaceConstraintsConnection = connect(surface, &SurfaceInterface::lockedPointerRegionChanged,
++                                                 this, &WaylandBackend::watchPointerConstraints);
++        if (auto lock = surface->lockedPointer()) {
++            m_clientLockConnection = connect(lock, &LockedPointerV1Interface::lockedChanged,
++                                             this, &WaylandBackend::updateClientPointerLock);
++        }
++    }
++    updateClientPointerLock();
++}
++
++void WaylandBackend::updateClientPointerLock()
++{
++    auto surface = waylandServer()->seat()->focusedPointerSurface();
++    auto lock = surface ? surface->lockedPointer() : nullptr;
++    const bool locked = lock && lock->isLocked();
++    if (m_clientPointerLocked == locked) {
++        return;
++    }
++    m_clientPointerLocked = locked;
++    // A manual grab outlives inner-client focus; an automatic grab does not.
++    if (locked && !m_pointerLockRequested) {
++        setPointerLock(true);
++        m_automaticPointerLock = m_pointerLockRequested;
++    } else if (!locked && m_automaticPointerLock) {
++        m_automaticPointerLock = false;
++        setPointerLock(false);
++    }
++}
++
++void WaylandBackend::setPointerLock(bool requested)
++{
++    if (m_pointerLockRequested == requested || !supportsPointerLock()) {
+         return;
+     }
+-    if (!m_seat) {
++    if (!m_seat || !m_seat->pointerDevice()) {
+         return;
+     }
+     auto pointer = m_seat->pointerDevice()->nativePointer();
+@@ -600,9 +668,9 @@ void WaylandBackend::togglePointerLock()
+     }
+
+     for (auto output : std::as_const(m_outputs)) {
+-        output->lockPointer(m_seat->pointerDevice()->nativePointer(), !m_pointerLockRequested);
++        output->lockPointer(pointer, requested);
+     }
+-    m_pointerLockRequested = !m_pointerLockRequested;
++    m_pointerLockRequested = requested;
+ }
+
+ QList<CompositingType> WaylandBackend::supportedCompositors() const
+--- a/src/backends/wayland/wayland_backend.h
++++ b/src/backends/wayland/wayland_backend.h
+@@ -229,6 +229,7 @@ public:
+
+     bool supportsPointerLock();
+     void togglePointerLock();
++    void watchPointerConstraints();
+
+     QList<CompositingType> supportedCompositors() const override;
+
+@@ -258,6 +259,8 @@ Q_SIGNALS:
+
+ private:
+     void createOutputs();
++    void setPointerLock(bool requested);
++    void updateClientPointerLock();
+     void destroyOutputs();
+     WaylandOutput *createOutput(const QString &name, const QSize &size, qreal scale, bool fullscreen, BackendOutput::Capabilities capabilities);
+     void removeOutput(WaylandOutput *output);
+@@ -268,7 +271,12 @@ private:
+     WaylandEglBackend *m_eglBackend = nullptr;
+     QList<WaylandOutput *> m_outputs;
+     bool m_pointerLockRequested = false;
++    bool m_clientPointerLocked = false;
++    bool m_automaticPointerLock = false;
++    QMetaObject::Connection m_surfaceConstraintsConnection;
++    QMetaObject::Connection m_clientLockConnection;
+     RenderDevice *m_renderDevice = nullptr;
++    bool m_ownsRenderDevice = false;
+     std::map<GraphicsBuffer *, std::unique_ptr<WaylandBuffer>> m_buffers;
+ };
+
+--- a/src/backends/wayland/wayland_display.cpp
++++ b/src/backends/wayland/wayland_display.cpp
+@@ -406,8 +406,8 @@ void WaylandDisplay::registry_global(void *data, wl_registry *registry, uint32_t
+         display->m_xdgDecorationManager = std::make_unique<KWayland::Client::XdgDecorationManager>();
+         display->m_xdgDecorationManager->setup(static_cast<zxdg_decoration_manager_v1 *>(wl_registry_bind(registry, name, &zxdg_decoration_manager_v1_interface, std::min(version, 1u))));
+     } else if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0) {
+-        if (version < 4) {
+-            qWarning("zwp_linux_dmabuf_v1 v4 or newer is needed");
++        if (version < 3) {
++            qWarning("zwp_linux_dmabuf_v1 v3 or newer is needed");
+             return;
+         }
+         display->m_linuxDmabuf = std::make_unique<WaylandClient::LinuxDmabufV1>(registry, name, std::min(version, 4u));
+--- a/src/backends/wayland/wayland_egl_backend.cpp
++++ b/src/backends/wayland/wayland_egl_backend.cpp
+@@ -93,7 +93,7 @@ std::optional<OutputLayerBeginFrameInfo> WaylandEglLayer::beginFrame(OutputFrame
+     }
+
+     m_buffer = m_swapchain->acquire();
+-    if (!m_buffer) {
++    if (!m_buffer || !m_backend->eglDisplayObject()->acquireDmaBuf(m_buffer->buffer(), true)) {
+         return std::nullopt;
+     }
+
+@@ -125,6 +125,10 @@ bool WaylandEglLayer::endFrame(const Region &renderedDeviceRegion, const Region
+     glFlush();
+     EGLNativeFence releaseFence{m_backend->eglDisplayObject()};
+
++    if (!m_backend->eglDisplayObject()->releaseDmaBuf(m_buffer->buffer(), releaseFence.fileDescriptor(), true)) {
++        return false;
++    }
++
+     // The damage is where the picture changed, and the picture is composed the way the user
+     // sees it. What the host reads is the buffer, which a rotated display fills turned, so
+     // the region has to be turned with it - the journal stays in the picture's own
+@@ -145,6 +149,11 @@ bool WaylandEglLayer::earlyScanoutChecks()
+
+ bool WaylandEglLayer::importScanoutBuffer(GraphicsBuffer *buffer, FileDescriptor &&syncFd, const std::shared_ptr<OutputFrame> &frame)
+ {
++    // An explicit producer fence cannot be passed directly to a v3 parent.
++    if (m_backend->eglDisplayObject()->dmaBufSyncRequired() && syncFd.isValid()
++        && !m_backend->eglDisplayObject()->releaseDmaBuf(buffer, syncFd, true)) {
++        return false;
++    }
+     setBuffer(buffer, Region::infinite());
+     return true;
+ }
+@@ -205,7 +214,7 @@ std::optional<OutputLayerBeginFrameInfo> WaylandEglCursorLayer::beginFrame(Outpu
+     }
+
+     m_buffer = m_swapchain->acquire();
+-    if (!m_buffer) {
++    if (!m_buffer || !m_backend->eglDisplayObject()->acquireDmaBuf(m_buffer->buffer(), true)) {
+         return std::nullopt;
+     }
+
+@@ -229,12 +238,15 @@ bool WaylandEglCursorLayer::endFrame(const Region &renderedDeviceRegion, const R
+     // Flush rendering commands to the dmabuf.
+     glFlush();
+
++    EGLNativeFence releaseFence{m_backend->eglDisplayObject()};
++    if (!m_backend->eglDisplayObject()->releaseDmaBuf(m_buffer->buffer(), releaseFence.fileDescriptor(), true)) {
++        return false;
++    }
+     wl_buffer *buffer = m_backend->backend()->importBuffer(m_buffer->buffer());
+     Q_ASSERT(buffer);
+
+     static_cast<WaylandOutput *>(m_output.get())->cursor()->update(buffer, m_buffer->buffer()->size() / m_output->scale(), (hotspot() / m_output->scale()).toPoint());
+
+-    EGLNativeFence releaseFence{m_backend->eglDisplayObject()};
+     m_swapchain->release(m_buffer, releaseFence.takeFileDescriptor());
+     return true;
+ }
+@@ -299,6 +311,17 @@ bool WaylandEglBackend::init()
+         qCWarning(KWIN_WAYLAND_BACKEND, "Could not initialize rendering context");
+         return false;
+     }
++    if (eglDisplayObject()->dmaBufSyncRequired()) {
++        const auto formats = m_backend->display()->linuxDmabuf()->formats();
++        auto chain = EglSwapchain::create(renderDevice(), {.size = QSize(64, 64), .format = DRM_FORMAT_XRGB8888, .modifiers = formats.value(DRM_FORMAT_XRGB8888)});
++        auto slot = chain ? chain->acquire() : nullptr;
++        EGLNativeFence fence{eglDisplayObject()};
++        if (!slot || !eglDisplayObject()->acquireDmaBuf(slot->buffer(), true)
++            || !eglDisplayObject()->releaseDmaBuf(slot->buffer(), fence.fileDescriptor(), true)) {
++            qCWarning(KWIN_WAYLAND_BACKEND) << "Linear DMA heap EGL import or synchronization unavailable";
++            return false;
++        }
++    }
+     initWayland();
+     return true;
+ }
+--- a/src/backends/wayland/wayland_output.cpp
++++ b/src/backends/wayland/wayland_output.cpp
+@@ -516,7 +516,7 @@ void WaylandOutput::lockPointer(Pointer *pointer, bool lock)
+     }
+
+     Q_ASSERT(!m_pointerLock);
+-    m_pointerLock.reset(m_backend->display()->pointerConstraints()->lockPointer(surface(), pointer, nullptr, PointerConstraints::LifeTime::OneShot));
++    m_pointerLock.reset(m_backend->display()->pointerConstraints()->lockPointer(surface(), pointer, nullptr, PointerConstraints::LifeTime::Persistent));
+     if (!m_pointerLock->isValid()) {
+         m_pointerLock.reset();
+         return;
+@@ -528,7 +528,7 @@ void WaylandOutput::lockPointer(Pointer *pointer, bool lock)
+         Q_EMIT m_backend->pointerLockChanged(true);
+     });
+     connect(m_pointerLock.get(), &LockedPointer::unlocked, this, [this]() {
+-        m_pointerLock.reset();
++        // Keep the request across host focus loss; manual release destroys it.
+         inhibitShortcuts(false);
+         m_hasPointerLock = false;
+         updateWindowTitle();
+--- a/src/compositor.cpp
++++ b/src/compositor.cpp
+@@ -211,6 +211,9 @@ static RenderDevice *selectRenderDevice()
+     if (!s_drmDevicesEnv.isEmpty()) {
+         return GpuManager::self()->softwareDevice();
+     }
++    if (auto nested = GpuManager::self()->findDevice(RenderDevice::AnonymousDeviceId)) {
++        return nested;
++    }
+
+     const auto &devices = GpuManager::self()->renderDevices();
+     if (devices.empty()) {
+@@ -266,7 +269,7 @@ bool Compositor::attemptOpenGLCompositing()
+     }
+     std::unique_ptr<EglBackend> backend = kwinApp()->outputBackend()->createOpenGLBackend(device);
+     if (!backend->init()) {
+-        if (!m_primaryDevice) {
++        if (!m_primaryDevice && GpuManager::self()->softwareDevice() && device != GpuManager::self()->softwareDevice()) {
+             device = GpuManager::self()->softwareDevice();
+             backend = kwinApp()->outputBackend()->createOpenGLBackend(device);
+             if (backend->init()) {
+@@ -308,7 +311,7 @@ bool Compositor::attemptOpenGLCompositing()
+     return true;
+ }
+
+-void Compositor::createRenderer()
++bool Compositor::createRenderer()
+ {
+     // If compositing has been restarted, try to use the last used compositing type.
+     const QList<CompositingType> availableCompositors = kwinApp()->outputBackend()->supportedCompositors();
+@@ -348,9 +351,15 @@ void Compositor::createRenderer()
+             break;
+         } else if (qEnvironmentVariableIsSet("KWIN_COMPOSE")) {
+             qCCritical(KWIN_CORE) << "Could not fulfill the requested compositing mode in KWIN_COMPOSE:" << type << ". Exiting.";
+-            qApp->quit();
++            break;
+         }
+     }
++    if (m_backend) {
++        return true;
++    }
++    qCCritical(KWIN_CORE) << "The used windowing system requires compositing";
++    QMetaObject::invokeMethod(qApp, [] { QCoreApplication::exit(1); }, Qt::QueuedConnection);
++    return false;
+ }
+
+ void Compositor::start()
+@@ -365,16 +374,8 @@ void Compositor::start()
+     Q_EMIT aboutToToggleCompositing();
+     m_state = State::Starting;
+
+-    if (!m_backend) {
+-        createRenderer();
+-    }
+-
+-    if (!m_backend) {
++    if (!m_backend && !createRenderer()) {
+         m_state = State::Off;
+-
+-        qCCritical(KWIN_CORE) << "The used windowing system requires compositing";
+-        qCCritical(KWIN_CORE) << "We are going to quit KWin now as it is broken";
+-        qApp->quit();
+         return;
+     }
+
+--- a/src/compositor.h
++++ b/src/compositor.h
+@@ -74,7 +74,7 @@ public:
+     RenderBackend *backend() const;
+     RenderDevice *primaryDevice() const;
+
+-    void createRenderer();
++    bool createRenderer();
+
+ Q_SIGNALS:
+     void compositingToggled(bool active);
+--- a/src/core/gpumanager.cpp
++++ b/src/core/gpumanager.cpp
+@@ -132,6 +132,11 @@ void GpuManager::updateCompatibilityMap()
+ {
+     m_compatibleDeviceMap.clear();
+
++    // V3 buffers have no DRM device id. Keep this association internal.
++    if (auto nested = findDevice(RenderDevice::AnonymousDeviceId)) {
++        m_compatibleDeviceMap[nested->deviceId()] = nested;
++    }
++
+     if (m_udmabufDevId) {
+         m_compatibleDeviceMap[*m_udmabufDevId] = m_softwareDevice;
+     }
+@@ -171,6 +176,9 @@ void GpuManager::updateCompatibilityMap()
+ RenderDevice *GpuManager::findCompatibleRenderDevice(drmDevicePtr device) const
+ {
+     auto candidates = m_renderDevices | std::views::filter([device](const auto &renderDevice) {
++        if (renderDevice->deviceId() == RenderDevice::AnonymousDeviceId) {
++            return false;
++        }
+         if (!renderDevice->drmDevice()) {
+             return true;
+         }
+--- a/src/core/renderdevice.cpp
++++ b/src/core/renderdevice.cpp
+@@ -94,7 +94,7 @@ RenderDevice::RenderDevice(std::unique_ptr<DrmDevice> &&device, std::unique_ptr<
+ }
+
+ RenderDevice::RenderDevice(std::unique_ptr<UDmabufAllocator> &&allocator, std::unique_ptr<EglDisplay> &&display, dev_t deviceId)
+-    : m_udmabufAllocator(std::move(allocator))
++    : m_allocator(std::move(allocator))
+     , m_display(std::move(display))
+     , m_vulkanInstance(createVulkanInstance(m_vulkanContext))
+     , m_path(QStringLiteral("/dev/udmabuf"))
+@@ -105,6 +105,17 @@ RenderDevice::RenderDevice(std::unique_ptr<UDmabufAllocator> &&allocator, std::u
+     m_allImportableFormats = getImportFormats(m_display.get(), m_vulkanDevice.get());
+ }
+
++// A nested EGL platform owns import and allocation without a DRM device ID.
++RenderDevice::RenderDevice(std::unique_ptr<GraphicsBufferAllocator> allocator, std::unique_ptr<EglDisplay> display)
++    : m_allocator(std::move(allocator))
++    , m_display(std::move(display))
++    , m_vulkanInstance(nullptr)
++    , m_deviceId(AnonymousDeviceId)
++{
++    fetchName();
++    m_allImportableFormats = getImportFormats(m_display.get(), nullptr);
++}
++
+ RenderDevice::~RenderDevice()
+ {
+ }
+@@ -131,7 +142,7 @@ dev_t RenderDevice::deviceId() const
+
+ GraphicsBufferAllocator *RenderDevice::allocator() const
+ {
+-    return m_udmabufAllocator ? m_udmabufAllocator.get() : m_device->allocator();
++    return m_allocator ? m_allocator.get() : m_device->allocator();
+ }
+
+ EglDisplay *RenderDevice::eglDisplay() const
+--- a/src/core/renderdevice.h
++++ b/src/core/renderdevice.h
+@@ -33,8 +33,10 @@ class KWIN_EXPORT RenderDevice : public QObject
+     Q_OBJECT
+
+ public:
++    static constexpr dev_t AnonymousDeviceId = 0; // Internal v3 routing key, never a feedback device.
+     explicit RenderDevice(std::unique_ptr<DrmDevice> &&device, std::unique_ptr<EglDisplay> &&display);
+     explicit RenderDevice(std::unique_ptr<UDmabufAllocator> &&allocator, std::unique_ptr<EglDisplay> &&display, dev_t deviceId);
++    RenderDevice(std::unique_ptr<GraphicsBufferAllocator> allocator, std::unique_ptr<EglDisplay> display);
+     ~RenderDevice();
+
+     /**
+@@ -113,7 +115,7 @@ private:
+     void fetchName();
+
+     const std::unique_ptr<DrmDevice> m_device;
+-    const std::unique_ptr<UDmabufAllocator> m_udmabufAllocator;
++    const std::unique_ptr<GraphicsBufferAllocator> m_allocator;
+     const std::unique_ptr<EglDisplay> m_display;
+     const vk::raii::Context m_vulkanContext;
+     const vk::raii::Instance m_vulkanInstance;
+--- a/src/main_wayland.cpp
++++ b/src/main_wayland.cpp
+@@ -153,7 +153,9 @@ void ApplicationWayland::performStartup()
+     createA11yManager();
+
+     auto compositor = Compositor::create();
+-    compositor->createRenderer();
++    if (!compositor->createRenderer()) {
++        return;
++    }
+     createWorkspace();
+     createScene();
+     createPlugins();
+--- a/src/opengl/eglbackend.cpp
++++ b/src/opengl/eglbackend.cpp
+@@ -147,7 +147,7 @@ void EglBackend::updateDmabufTranches()
+         });
+     }
+
+-    LinuxDmaBufV1ClientBufferIntegration *dmabuf = waylandServer()->linuxDmabuf();
++    LinuxDmaBufV1ClientBufferIntegration *dmabuf = waylandServer()->ensureLinuxDmabuf(m_renderDevice->deviceId() != RenderDevice::AnonymousDeviceId);
+     dmabuf->setRenderBackend(this);
+     dmabuf->setSupportedFormatsWithModifiers(m_tranches);
+ }
+@@ -168,7 +168,8 @@ bool EglBackend::initClientExtensions()
+
+     m_clientExtensions = clientExtensionsString.split(' ');
+
+-    for (const QByteArray &extension : {QByteArrayLiteral("EGL_EXT_platform_base"), QByteArrayLiteral("EGL_KHR_platform_gbm")}) {
++    const auto platform = m_renderDevice->deviceId() == RenderDevice::AnonymousDeviceId ? QByteArrayLiteral("EGL_KHR_platform_wayland") : QByteArrayLiteral("EGL_KHR_platform_gbm");
++    for (const QByteArray &extension : {QByteArrayLiteral("EGL_EXT_platform_base"), platform}) {
+         if (!hasClientExtension(extension)) {
+             qCWarning(KWIN_OPENGL, "Required client extension %s is not supported", qPrintable(extension));
+             return false;
+--- a/src/opengl/egldisplay.cpp
++++ b/src/opengl/egldisplay.cpp
+@@ -7,6 +7,9 @@
+     SPDX-License-Identifier: GPL-2.0-or-later
+ */
+ #include "egldisplay.h"
++#include "eglnativefence.h"
++#include <linux/dma-buf.h>
++#include <sys/ioctl.h>
+ #include "core/drm_formats.h"
+ #include "core/drmdevice.h"
+ #include "core/gpumanager.h"
+@@ -33,6 +36,58 @@
+ namespace KWin
+ {
+
++void EglDisplay::setDmaBufSyncRequired(bool required)
++{
++    m_dmaBufSyncRequired = required;
++}
++
++bool EglDisplay::dmaBufSyncRequired() const
++{
++    return m_dmaBufSyncRequired;
++}
++
++bool EglDisplay::synchronousDmaBufRendering() const
++{
++    return m_dmaBufSyncRequired && !m_supportsNativeFence && m_isSoftwareRenderer;
++}
++
++bool EglDisplay::acquireDmaBuf(GraphicsBuffer *buffer, bool write)
++{
++    const auto attributes = buffer->dmabufAttributes();
++    if (!m_dmaBufSyncRequired || !attributes) {
++        return true;
++    }
++    for (int plane = 0; plane < attributes->planeCount; ++plane) {
++        dma_buf_export_sync_file sync{.flags = uint32_t(write ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ), .fd = -1};
++        if (ioctl(attributes->fd[plane].get(), DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &sync) < 0) {
++            return false;
++        }
++        auto fence = EGLNativeFence::importFence(this, FileDescriptor(sync.fd));
++        if (!fence.waitSync()) {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool EglDisplay::releaseDmaBuf(GraphicsBuffer *buffer, const FileDescriptor &fence, bool write)
++{
++    const auto attributes = buffer->dmabufAttributes();
++    if (!m_dmaBufSyncRequired || !attributes) {
++        return true;
++    }
++    if (!fence.isValid()) {
++        return synchronousDmaBufRendering();
++    }
++    for (int plane = 0; plane < attributes->planeCount; ++plane) {
++        dma_buf_import_sync_file sync{.flags = uint32_t(write ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ), .fd = fence.get()};
++        if (ioctl(attributes->fd[plane].get(), DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &sync) < 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ static void epoxyFailureWorkaround()
+ {
+     // do nothing
+--- a/src/opengl/egldisplay.h
++++ b/src/opengl/egldisplay.h
+@@ -25,6 +25,7 @@ namespace KWin
+
+ struct DmaBufAttributes;
+ class GLTexture;
++class FileDescriptor;
+ class GraphicsBuffer;
+ class DrmDevice;
+
+@@ -46,6 +47,11 @@ public:
+     bool isSoftwareRenderer() const;
+     bool supportsBufferAge() const;
+     bool supportsNativeFence() const;
++    void setDmaBufSyncRequired(bool required);
++    bool dmaBufSyncRequired() const;
++    bool synchronousDmaBufRendering() const;
++    bool acquireDmaBuf(GraphicsBuffer *buffer, bool write);
++    bool releaseDmaBuf(GraphicsBuffer *buffer, const FileDescriptor &fence, bool write);
+
+     const FormatModifierMap &nonExternalOnlySupportedDrmFormats() const;
+     const FormatModifierMap &allSupportedDrmFormats() const;
+@@ -90,6 +96,7 @@ private:
+     const std::optional<GpuType> m_type;
+     const bool m_supportsBufferAge;
+     const bool m_supportsNativeFence;
++    bool m_dmaBufSyncRequired = false;
+     const bool m_isSoftwareRenderer;
+     FormatModifierMap m_nonExternalOnlyFormats;
+     FormatModifierMap m_allFormats;
+--- a/src/opengl/eglnativefence.cpp
++++ b/src/opengl/eglnativefence.cpp
+@@ -7,6 +7,9 @@
+ #include "eglnativefence.h"
+ #include "egldisplay.h"
+
++#include <QDeadlineTimer>
++#include <cerrno>
++#include <poll.h>
+ #include <unistd.h>
+
+ namespace KWin
+@@ -22,7 +25,12 @@ EGLNativeFence::EGLNativeFence(EglDisplay *display)
+ {
+     if (!display->supportsNativeFence()) {
+         m_sync = EGL_NO_SYNC_KHR;
+-        glFlush();
++        if (display->synchronousDmaBufRendering()) {
++            // llvmpipe cannot export a sync file. Finish before publishing the buffer.
++            glFinish();
++        } else {
++            glFlush();
++        }
+         return;
+     }
+
+@@ -49,6 +57,12 @@ EGLNativeFence::~EGLNativeFence()
+     }
+ }
+
++EGLNativeFence::EGLNativeFence(EglDisplay *display, FileDescriptor &&importedFd)
++    : m_display(display)
++    , m_fileDescriptor(std::move(importedFd))
++{
++}
++
+ bool EGLNativeFence::isValid() const
+ {
+     return m_sync != EGL_NO_SYNC_KHR && m_fileDescriptor.isValid();
+@@ -66,11 +80,27 @@ FileDescriptor &&EGLNativeFence::takeFileDescriptor()
+
+ bool EGLNativeFence::waitSync() const
+ {
++    if (m_display->synchronousDmaBufRendering()) {
++        if (!m_fileDescriptor.isValid()) {
++            return false;
++        }
++        // EVENT_WAIT: incoming sync-file completion; reject a stalled producer.
++        QDeadlineTimer deadline(1000);
++        pollfd event{m_fileDescriptor.get(), POLLIN, 0};
++        int result;
++        do {
++            result = poll(&event, 1, int(deadline.remainingTime()));
++        } while (result < 0 && errno == EINTR && !deadline.hasExpired());
++        return result > 0 && (event.revents & (POLLIN | POLLERR | POLLNVAL)) == POLLIN;
++    }
+     return eglWaitSync(m_display->handle(), m_sync, 0) == EGL_TRUE;
+ }
+
+ EGLNativeFence EGLNativeFence::importFence(EglDisplay *display, FileDescriptor &&fd)
+ {
++    if (display->synchronousDmaBufRendering()) {
++        return EGLNativeFence(display, std::move(fd));
++    }
+     EGLint attributes[] = {
+         EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd.get(),
+         EGL_NONE};
+--- a/src/opengl/eglnativefence.h
++++ b/src/opengl/eglnativefence.h
+@@ -33,6 +33,7 @@ public:
+     static EGLNativeFence importFence(EglDisplay *display, FileDescriptor &&fd);
+
+ private:
++    EGLNativeFence(EglDisplay *display, FileDescriptor &&importedFd);
+     EGLSyncKHR m_sync = EGL_NO_SYNC_KHR;
+     EglDisplay *m_display = nullptr;
+     FileDescriptor m_fileDescriptor;
+--- a/src/scene/itemrenderer_opengl.cpp
++++ b/src/scene/itemrenderer_opengl.cpp
+@@ -12,6 +12,7 @@
+ #include "core/renderviewport.h"
+ #include "core/syncobjtimeline.h"
+ #include "effect/effect.h"
++#include "opengl/egldisplay.h"
+ #include "opengl/eglnativefence.h"
+ #include "scene/decorationitem.h"
+ #include "scene/imageitem.h"
+@@ -90,6 +91,14 @@ void ItemRendererOpenGL::endFrame()
+     m_context->popFramebuffer();
+
+     EGLNativeFence fence(m_renderDevice->eglDisplay());
++    for (auto *buffer : m_dmaBufReads) {
++        if (!m_renderDevice->eglDisplay()->releaseDmaBuf(buffer, fence.fileDescriptor(), false)) {
++            // Finish our reads before allowing reuse if the driver rejects the fence.
++            glFinish();
++        }
++        buffer->unref();
++    }
++    m_dmaBufReads.clear();
+     if (fence.isValid()) {
+         for (const auto &releasePoint : m_releasePoints) {
+             releasePoint->addReleaseFence(fence.fileDescriptor());
+@@ -270,6 +279,7 @@ bool ItemRendererOpenGL::createRenderNode(Item *item, RenderContext *context, co
+                     .colorDescription = item->colorDescription(),
+                     .renderingIntent = item->renderingIntent(),
+                     .bufferReleasePoint = texture->releasePoint(),
++                    .buffer = surfaceItem->buffer(),
+                     .paintHole = hole,
+                     .hasFloatingPointColor = texture->isFloatingPoint(),
+                     .layerDebugBox = m_debug.layerEnabled ? std::optional(item->rect()) : std::nullopt,
+@@ -523,6 +533,16 @@ bool ItemRendererOpenGL::renderItem(const RenderTarget &renderTarget, const Rend
+         }
+
+         if (renderNode.texture && !renderNode.paintHole) {
++            auto display = m_renderDevice->eglDisplay();
++            if (display->dmaBufSyncRequired() && renderNode.buffer && renderNode.buffer->dmabufAttributes()
++                && !renderNode.bufferReleasePoint && !m_dmaBufReads.contains(renderNode.buffer)) {
++                if (!display->acquireDmaBuf(renderNode.buffer, false)) {
++                    qCWarning(KWIN_OPENGL) << "Could not acquire client DMA-BUF for reading";
++                    continue;
++                }
++                renderNode.buffer->ref();
++                m_dmaBufReads.insert(renderNode.buffer);
++            }
+             glActiveTexture(GL_TEXTURE0);
+             renderNode.texture->bind();
+         }
+--- a/src/scene/itemrenderer_opengl.h
++++ b/src/scene/itemrenderer_opengl.h
+@@ -33,6 +33,7 @@ public:
+         std::shared_ptr<ColorDescription> colorDescription;
+         RenderingIntent renderingIntent;
+         std::shared_ptr<SyncReleasePoint> bufferReleasePoint;
++        GraphicsBuffer *buffer = nullptr;
+         QVector4D box;
+         QVector4D borderRadius;
+         int borderThickness = 0;
+@@ -100,6 +101,7 @@ private:
+     const std::shared_ptr<EglContext> m_context;
+     bool m_blendingEnabled = false;
+     std::unordered_set<std::shared_ptr<SyncReleasePoint>> m_releasePoints;
++    std::unordered_set<GraphicsBuffer *> m_dmaBufReads;
+
+     struct
+     {
+--- a/src/wayland-client/linuxdmabuf.cpp
++++ b/src/wayland-client/linuxdmabuf.cpp
+@@ -143,7 +143,9 @@ LinuxDmabufV1::LinuxDmabufV1(wl_registry *registry, uint32_t name, uint32_t vers
+     };
+     zwp_linux_dmabuf_v1_add_listener(m_dmabuf, &dmabufListener, this);
+
+-    m_defaultFeedback = std::make_unique<LinuxDmabufFeedbackV1>(zwp_linux_dmabuf_v1_get_default_feedback(m_dmabuf));
++    if (version >= 4) {
++        m_defaultFeedback = std::make_unique<LinuxDmabufFeedbackV1>(zwp_linux_dmabuf_v1_get_default_feedback(m_dmabuf));
++    }
+ }
+
+ LinuxDmabufV1::~LinuxDmabufV1()
+@@ -156,14 +158,14 @@ zwp_linux_dmabuf_v1 *LinuxDmabufV1::handle() const
+     return m_dmabuf;
+ }
+
+-dev_t LinuxDmabufV1::mainDevice() const
++std::optional<dev_t> LinuxDmabufV1::mainDevice() const
+ {
+-    return m_defaultFeedback->mainDevice();
++    return m_defaultFeedback ? std::optional{m_defaultFeedback->mainDevice()} : std::nullopt;
+ }
+
+ FormatModifierMap LinuxDmabufV1::formats() const
+ {
+-    return m_defaultFeedback->formats();
++    return m_defaultFeedback ? m_defaultFeedback->formats() : m_formats;
+ }
+
+ void LinuxDmabufV1::format(void *data, struct zwp_linux_dmabuf_v1 *zwp_linux_dmabuf_v1, uint32_t format)
+@@ -173,7 +175,9 @@ void LinuxDmabufV1::format(void *data, struct zwp_linux_dmabuf_v1 *zwp_linux_dma
+
+ void LinuxDmabufV1::modifier(void *data, struct zwp_linux_dmabuf_v1 *zwp_linux_dmabuf_v1, uint32_t format, uint32_t modifier_hi, uint32_t modifier_lo)
+ {
+-    // Not sent in v4 and onward.
++    auto *self = static_cast<LinuxDmabufV1 *>(data);
++    const uint64_t modifier = (uint64_t(modifier_hi) << 32) | modifier_lo;
++    self->m_formats[format].insert(modifier);
+ }
+
+ wl_buffer *LinuxDmabufV1::importBuffer(GraphicsBuffer *graphicsBuffer) const
+@@ -200,6 +204,9 @@ wl_buffer *LinuxDmabufV1::importBuffer(GraphicsBuffer *graphicsBuffer) const
+
+ std::unique_ptr<LinuxDmabufFeedbackV1> LinuxDmabufV1::getSurfaceFeedback(wl_surface *surface) const
+ {
++    if (!m_defaultFeedback) {
++        return nullptr;
++    }
+     return std::make_unique<LinuxDmabufFeedbackV1>(zwp_linux_dmabuf_v1_get_surface_feedback(m_dmabuf, surface));
+ }
+
+--- a/src/wayland-client/linuxdmabuf.h
++++ b/src/wayland-client/linuxdmabuf.h
+@@ -79,7 +79,7 @@ public:
+     ~LinuxDmabufV1();
+
+     zwp_linux_dmabuf_v1 *handle() const;
+-    dev_t mainDevice() const;
++    std::optional<dev_t> mainDevice() const;
+     FormatModifierMap formats() const;
+     /**
+      * NOTE that it's up to the calling client to take care of the
+@@ -95,6 +95,7 @@ private:
+
+     zwp_linux_dmabuf_v1 *m_dmabuf;
+     std::unique_ptr<LinuxDmabufFeedbackV1> m_defaultFeedback;
++    FormatModifierMap m_formats;
+ };
+
+ }
+--- a/src/wayland/linuxdmabufv1clientbuffer.cpp
++++ b/src/wayland/linuxdmabufv1clientbuffer.cpp
+@@ -30,8 +30,8 @@ namespace KWin
+
+ static const int s_version = 6;
+
+-LinuxDmaBufV1ClientBufferIntegrationPrivate::LinuxDmaBufV1ClientBufferIntegrationPrivate(LinuxDmaBufV1ClientBufferIntegration *q, Display *display)
+-    : QtWaylandServer::zwp_linux_dmabuf_v1(*display, s_version)
++LinuxDmaBufV1ClientBufferIntegrationPrivate::LinuxDmaBufV1ClientBufferIntegrationPrivate(LinuxDmaBufV1ClientBufferIntegration *q, Display *display, bool deviceFeedback)
++    : QtWaylandServer::zwp_linux_dmabuf_v1(*display, deviceFeedback ? s_version : 3)
+     , q(q)
+     , defaultFeedback(new LinuxDmaBufV1Feedback(this))
+ {
+@@ -353,9 +353,9 @@ bool LinuxDmaBufParamsV1::test(Resource *resource, uint32_t width, uint32_t heig
+     return true;
+ }
+
+-LinuxDmaBufV1ClientBufferIntegration::LinuxDmaBufV1ClientBufferIntegration(Display *display)
++LinuxDmaBufV1ClientBufferIntegration::LinuxDmaBufV1ClientBufferIntegration(Display *display, bool deviceFeedback)
+     : QObject(display)
+-    , d(new LinuxDmaBufV1ClientBufferIntegrationPrivate(this, display))
++    , d(new LinuxDmaBufV1ClientBufferIntegrationPrivate(this, display, deviceFeedback))
+ {
+ }
+
+--- a/src/wayland/linuxdmabufv1clientbuffer.h
++++ b/src/wayland/linuxdmabufv1clientbuffer.h
+@@ -70,7 +70,7 @@ class KWIN_EXPORT LinuxDmaBufV1ClientBufferIntegration : public QObject
+     Q_OBJECT
+
+ public:
+-    explicit LinuxDmaBufV1ClientBufferIntegration(Display *display);
++    explicit LinuxDmaBufV1ClientBufferIntegration(Display *display, bool deviceFeedback = true);
+     ~LinuxDmaBufV1ClientBufferIntegration() override;
+
+     RenderBackend *renderBackend() const;
+--- a/src/wayland/linuxdmabufv1clientbuffer_p.h
++++ b/src/wayland/linuxdmabufv1clientbuffer_p.h
+@@ -31,7 +31,7 @@ class LinuxDmaBufV1FormatTable;
+ class LinuxDmaBufV1ClientBufferIntegrationPrivate : public QtWaylandServer::zwp_linux_dmabuf_v1
+ {
+ public:
+-    LinuxDmaBufV1ClientBufferIntegrationPrivate(LinuxDmaBufV1ClientBufferIntegration *q, Display *display);
++    LinuxDmaBufV1ClientBufferIntegrationPrivate(LinuxDmaBufV1ClientBufferIntegration *q, Display *display, bool deviceFeedback);
+
+     LinuxDmaBufV1ClientBufferIntegration *q;
+     std::unique_ptr<LinuxDmaBufV1Feedback> defaultFeedback;
+--- a/src/wayland_server.cpp
++++ b/src/wayland_server.cpp
+@@ -503,10 +503,15 @@ bool WaylandServer::init()
+     return true;
+ }
+
+-LinuxDmaBufV1ClientBufferIntegration *WaylandServer::linuxDmabuf()
++LinuxDmaBufV1ClientBufferIntegration *WaylandServer::linuxDmabuf() const
++{
++    return m_linuxDmabuf;
++}
++
++LinuxDmaBufV1ClientBufferIntegration *WaylandServer::ensureLinuxDmabuf(bool deviceFeedback)
+ {
+     if (!m_linuxDmabuf) {
+-        m_linuxDmabuf = new LinuxDmaBufV1ClientBufferIntegration(m_display);
++        m_linuxDmabuf = new LinuxDmaBufV1ClientBufferIntegration(m_display, deviceFeedback);
+     }
+     return m_linuxDmabuf;
+ }
+--- a/src/wayland_server.h
++++ b/src/wayland_server.h
+@@ -137,7 +137,8 @@ public:
+
+     bool isKeyboardShortcutsInhibited() const;
+
+-    LinuxDmaBufV1ClientBufferIntegration *linuxDmabuf();
++    LinuxDmaBufV1ClientBufferIntegration *linuxDmabuf() const;
++    LinuxDmaBufV1ClientBufferIntegration *ensureLinuxDmabuf(bool deviceFeedback);
+
+     InputMethodV1Interface *inputMethod() const
+     {

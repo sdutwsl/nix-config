@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Publish the selected Mesa build through Flatpak's local GL.host extension."""
+import argparse
+import configparser
+import ctypes
+import errno
+import fcntl
+import hashlib
+import importlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+CONFIG = Path('/etc/magicdesk/mesa-prefix')
+BUILD_CONFIG = Path('/etc/magicdesk/mesa-build.json')
+PROBE = Path('/usr/local/libexec/magicdesk-mesa-probe')
+EXTENSION = 'org.freedesktop.Platform.GL.host'
+FORMAT = '6'
+
+
+class MesaABIError(ValueError):
+    pass
+
+
+def build_identity(prefix):
+    marker = prefix / '.complete'
+    if marker.is_file():
+        identity = marker.read_text().strip()
+        if identity:
+            return identity
+    # Nix owns publication and immutability; do not modify its store to add a stamp.
+    resolved = prefix.resolve()
+    if resolved.parent == Path('/nix/store') and re.fullmatch(r'[0-9a-z]{32}-.+', resolved.name):
+        return str(resolved)
+    raise ValueError('Incomplete Mesa build: ' + str(prefix))
+
+
+def public_directory(path):
+    try:
+        path.mkdir()
+    except FileExistsError:
+        if not path.is_dir() or path.is_symlink():
+            raise ValueError('Not a local Flatpak directory: ' + str(path))
+    else:
+        path.chmod(0o755)
+
+
+def prepare_environment(base):
+    # Host absolute driver paths are not valid inside a runtime. Use Flatpak's
+    # normal loader discovery, without overriding explicit per-app settings.
+    path = base / 'overrides/global'
+    data = configparser.ConfigParser(interpolation=None, strict=False)
+    data.optionxform = str
+    original = path.read_text() if path.exists() else ''
+    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
+    data.read_string(original)
+    unset = data.get('Context', 'unset-environment', fallback='').split(';')
+    unset = [key for key in unset if key]
+    changed = False
+    for key in ('VK_DRIVER_FILES', 'VK_ICD_FILENAMES',
+                '__EGL_VENDOR_LIBRARY_FILENAMES', 'LIBGL_DRIVERS_PATH', 'GBM_BACKENDS_PATH'):
+        if key not in unset and not data.has_option('Environment', key):
+            unset.append(key)
+            changed = True
+    if not changed:
+        return
+    if not data.has_section('Context'):
+        data.add_section('Context')
+    data.set('Context', 'unset-environment', ';'.join(unset) + ';')
+    output = io.StringIO()
+    data.write(output, space_around_delimiters=False)
+    public_directory(path.parent)
+    fd, name = tempfile.mkstemp(prefix='.magicdesk-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(output.getvalue())
+            os.fchmod(stream.fileno(), mode)
+        if (path.read_text() if path.exists() else '') != original:
+            raise ValueError('Flatpak overrides changed during GPU preparation; retry')
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def runtime_groups(base):
+    groups = {}
+    for metadata in sorted((base / 'runtime').glob('*/aarch64/*/active/metadata')):
+        data = configparser.ConfigParser(interpolation=None, strict=False)
+        data.read(metadata)
+        section = 'Extension org.freedesktop.Platform.GL'
+        if not data.has_section(section):
+            continue
+        layout = data.get(section, 'directory', fallback='')
+        if not layout.startswith('lib/') or '..' in layout.split('/'):
+            raise ValueError('Invalid GL extension directory: ' + layout)
+        versions = data.get(section, 'versions', fallback=data.get(section, 'version',
+                           fallback=metadata.parents[1].name)).split(';')
+        # 1.4 is the unversioned NVIDIA ABI, not a Mesa compatibility promise.
+        branch = next((v for v in versions if re.fullmatch(r'\d{2}\.\d{2}', v)), None)
+        if branch and data.getboolean(section, 'subdirectories', fallback=False):
+            groups.setdefault(branch, []).append((metadata.resolve(), layout))
+    return groups
+
+
+def relocate_json(source, target, root):
+    data = json.loads(source.read_text())
+    name = Path(data['ICD']['library_path']).name
+    if not (target.parents[2] / 'lib' / name).is_file():
+        raise ValueError('Missing Mesa ICD library: ' + name)
+    data['ICD']['library_path'] = root + '/lib/' + name
+    public_directory(target.parent.parent)
+    public_directory(target.parent)
+    target.write_text(json.dumps(data) + '\n')
+    target.chmod(0o644)
+
+
+def stage_bundle(prefix, directory, layout):
+    shutil.copytree(prefix / 'lib', directory / 'lib', symlinks=True)
+    # The sandbox user reads the copy; the installer must also be able to
+    # remove a rejected copy of a read-only store output. Leave the source alone.
+    libraries = directory / 'lib'
+    libraries.chmod(0o755)
+    for path in libraries.rglob('*'):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            path.chmod(0o755)
+        elif stat.S_ISREG(mode):
+            path.chmod(0o755 if mode & 0o111 else 0o644)
+    # Development files are not part of a runtime extension.
+    shutil.rmtree(directory / 'lib/pkgconfig', ignore_errors=True)
+    root = '/usr/' + layout + '/host'
+    relocate_json(prefix / 'share/vulkan/icd.d/freedreno_icd.aarch64.json',
+                  directory / 'vulkan/icd.d/magicdesk.json', root)
+    relocate_json(prefix / 'share/glvnd/egl_vendor.d/50_mesa.json',
+                  directory / 'glvnd/egl_vendor.d/50_magicdesk.json', root)
+
+
+def verify_runtime(metadata, bundle):
+    files = metadata.parent / 'files'
+    loaders = list(files.glob('lib/ld-linux-aarch64.so.1'))
+    loaders += list(files.glob('lib/*/ld-linux-aarch64.so.1'))
+    if not loaders:
+        raise ValueError('No ARM64 glibc loader in ' + str(metadata))
+    loader = '/usr/' + str(loaders[0].relative_to(files))
+    libraries = [str(p.relative_to(bundle)) for p in sorted((bundle / 'lib').rglob('*.so*'))
+                 if p.is_file() and not p.is_symlink()]
+    if not libraries:
+        raise ValueError('Empty Mesa library set')
+    command = ['bwrap', '--unshare-pid', '--unshare-net', '--unshare-ipc',
+               '--ro-bind', str(files), '/usr', '--symlink', 'usr/lib', '/lib',
+               '--symlink', 'usr/bin', '/bin', '--dev', '/dev', '--proc', '/proc',
+               '--ro-bind', str(bundle), '/mdgl', '--ro-bind', str(PROBE), '/probe',
+               '--chdir', '/', '--', loader, '--library-path',
+               '/mdgl/lib:/usr/lib/aarch64-linux-gnu:/usr/lib', '--preload', '/probe', '/usr/bin/true']
+    environment = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C',
+                   'MD_MESA_PROBE_LIBRARIES': '\n'.join('/mdgl/' + name for name in libraries)}
+    # EVENT_WAIT: the runtime loader/dlopen probe exits; timeout rejects admission.
+    result = subprocess.run(command, env=environment,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, timeout=30)
+    if result.returncode:
+        # Only a completed dlopen probe can request an SDK rebuild. A broken
+        # sandbox/loader or timed-out process is not evidence of a driver ABI mismatch.
+        error = MesaABIError if result.returncode == 1 and result.stdout.startswith('/mdgl/') else ValueError
+        raise error('Mesa cannot load in ' + str(metadata) + ':\n' + result.stdout)
+    if not result.stdout.endswith('MD_MESA_PROBE_OK\n'):
+        raise ValueError('Runtime loader did not execute the Mesa ABI probe:\n' + result.stdout)
+
+
+def sdk_build(base, prefix, metadata, cache):
+    if not BUILD_CONFIG.is_file():
+        raise ValueError('This Mesa installation has no retained SDK build sources; '
+                         'select a Mesa build compatible with the installed Flatpak runtime')
+    config = json.loads(BUILD_CONFIG.read_text())
+    if config['identity'] != build_identity(prefix):
+        raise ValueError('Mesa source selection does not match its build configuration')
+    source = Path(config['source'])
+    if not source.is_absolute() or not (source / '.patched').is_file():
+        raise ValueError('Mesa sources are missing; resume the Turnip recipe first')
+    data = configparser.ConfigParser(interpolation=None, strict=False)
+    data.read(metadata)
+    runtime = data.get('Runtime', 'runtime')
+    sdk = data.get('Runtime', 'sdk')
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/aarch64/[A-Za-z0-9_.-]+', sdk):
+        raise ValueError('Invalid Flatpak SDK reference: ' + sdk)
+    user_base = Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'flatpak'
+    if base == user_base.resolve():
+        installation = '--user'
+    elif base == Path('/var/lib/flatpak') and os.geteuid() == 0:
+        installation = '--system'
+    else:
+        raise ValueError('Run Mesa preparation as the owner of this Flatpak installation: ' + str(base))
+
+    def info(ref, field):
+        return subprocess.run(['flatpak', installation, 'info', field, ref], text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+
+    location = info(sdk, '--show-location')
+    if location.returncode:
+        origin = info(runtime, '--show-origin')
+        origin.check_returncode()
+        # This helper also runs as an installation trigger. Starting another
+        # Flatpak transaction here would recurse into the publisher/installer locks.
+        raise ValueError('Matching Mesa SDK is required. Run: flatpak ' + installation +
+                         ' install ' + origin.stdout.strip() + ' ' + sdk +
+                         '; then magicdesk-flatpak-gl --build-sdk ' + shlex.quote(str(base)))
+    sdk_path = Path(location.stdout.strip()).resolve()
+    if not (sdk_path / 'metadata').is_file():
+        raise ValueError('Missing SDK deployment: ' + str(sdk_path))
+    build_config = {key: value for key, value in config.items() if key != 'jobs'}
+    identity = hashlib.sha256(json.dumps([build_config, str(sdk_path)], sort_keys=True).encode()).hexdigest()
+    work = cache / ('sdk-' + identity)
+    work.mkdir(exist_ok=True)
+    output = work / 'prefix'
+    if (output / '.complete').is_file():
+        if (output / '.complete').read_text().strip() != identity:
+            raise ValueError('Mesa SDK build identity mismatch')
+        return output
+    app = work / 'app'
+    if not (app / 'metadata').is_file():
+        name, arch, branch = sdk.split('/')
+        subprocess.run(['flatpak', 'build-init', '--arch=' + arch, str(app),
+                        'io.github.mekhontsev.MesaBuild', name, runtime.split('/')[0], branch], check=True)
+    # The recipe already installs these build tools. Only their portable Python
+    # modules cross the SDK boundary, never host extension modules or libc.
+    modules = work / 'python'
+    modules.mkdir(exist_ok=True)
+    for name in ('yaml', 'mako', 'markupsafe', 'packaging', 'ply'):
+        module = importlib.import_module(name)
+        root = Path(module.__file__).parent
+        for path in root.rglob('*.py'):
+            target = modules / name / path.relative_to(root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+    command = ['flatpak', 'build', '--filesystem=' + str(source) + ':ro',
+               '--filesystem=' + str(work), '--env=PYTHONPATH=' + str(modules), str(app)]
+    build = work / 'build'
+    configure = ['meson', 'setup'] + (['--reconfigure'] if (build / 'build.ninja').is_file() else [])
+    configure += [str(build), str(source), '--prefix=' + str(output), '--libdir=lib',
+                  '--buildtype=release', '--wrap-mode=nodownload',
+                  '-Dc_link_args=-Wl,-rpath,$ORIGIN:$ORIGIN/..',
+                  '-Dcpp_link_args=-Wl,-rpath,$ORIGIN:$ORIGIN/..', '-Dgbm-backends-path=$ORIGIN/gbm']
+    print('Building Mesa for Flatpak SDK ' + sdk + '; cached objects are retained on failure', flush=True)
+    subprocess.run(command + configure + config['options'], check=True)
+    subprocess.run(command + ['ninja', '-C', str(build), '-j', str(config['jobs'])], check=True)
+    stage = work / 'stage'
+    shutil.rmtree(stage, ignore_errors=True)
+    subprocess.run(command + ['meson', 'install', '-C', str(build), '--no-rebuild',
+                              '--destdir', str(stage)], check=True)
+    built = stage / str(output).lstrip('/')
+    (built / '.complete').write_text(identity + '\n')
+    os.rename(built, output)
+    return output
+
+
+def owned(link):
+    return not link.is_symlink() and (link / '.magicdesk-gl').is_file()
+
+
+def publish(candidate, destination):
+    if not destination.exists():
+        os.rename(candidate, destination)
+        return False
+    # Exchange whole directories: relative symlinks inside an extension remain
+    # valid after Flatpak mounts it; live sandboxes retain the old directory.
+    rename = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, 'libc does not provide renameat2 for atomic GL replacement')
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(candidate), -100, os.fsencode(destination), 2):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return True
+
+
+def retire(link, bundles):
+    if owned(link):
+        unused = Path(tempfile.mkdtemp(prefix='retired-', dir=bundles))
+        os.replace(link, unused)
+
+
+def write_receipt(directory, receipt):
+    fd, name = tempfile.mkstemp(prefix='.receipt-', dir=directory)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(json.dumps(receipt) + '\n')
+            os.fchmod(stream.fileno(), 0o644)
+        os.replace(name, directory / '.magicdesk-gl')
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def extension_directory(base):
+    destination = base
+    for name in ('extension', EXTENSION, 'aarch64'):
+        destination = destination / name
+        public_directory(destination)
+    return destination
+
+
+def prepare(base, prefix, build_sdk=False):
+    base = base.resolve()
+    if not (base / 'runtime').is_dir():
+        return
+    bundles = base / '.magicdesk-gl'
+    bundles.mkdir(exist_ok=True)
+    with (bundles / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        destination = base / 'extension' / EXTENSION / 'aarch64'
+        groups = runtime_groups(base) if prefix else {}
+        failed = []
+        if prefix:
+            identity = build_identity(prefix)
+        for branch, runtimes in groups.items():
+            link = destination / branch
+            if os.path.lexists(link) and not owned(link):
+                failed.append('Not replacing an independently installed GL.host: ' + str(link))
+                continue
+            layouts = {layout for _, layout in runtimes}
+            if len(layouts) != 1:
+                failed.append('Conflicting GL paths for runtime branch ' + branch)
+                retire(link, bundles)
+                continue
+            layout = next(iter(layouts))
+            receipt = [FORMAT, str(prefix), identity, layout,
+                       [str(path) for path, _ in runtimes]]
+            temporary = None
+            try:
+                previous = json.loads((link / '.magicdesk-gl').read_text()) if owned(link) else None
+                if previous == receipt:
+                    continue
+                if isinstance(previous, list) and previous[:4] == receipt[:4]:
+                    try:
+                        for metadata, _ in runtimes:
+                            verify_runtime(metadata, link)
+                    except MesaABIError:
+                        pass
+                    else:
+                        write_receipt(link, receipt)
+                        continue
+                temporary = Path(tempfile.mkdtemp(prefix='.prepare-', dir=bundles))
+                stage_bundle(prefix, temporary, layout)
+                try:
+                    for metadata, _ in runtimes:
+                        verify_runtime(metadata, temporary)
+                except MesaABIError as error:
+                    if not build_sdk:
+                        raise MesaABIError(str(error) + '\nNo Mesa compilation was started. '
+                                           'To explicitly build a separate Flatpak driver, run: '
+                                           'magicdesk-flatpak-gl --build-sdk ' + shlex.quote(str(base))) from error
+                    built = sdk_build(base, prefix, runtimes[0][0], bundles)
+                    shutil.rmtree(temporary)
+                    temporary = Path(tempfile.mkdtemp(prefix='.prepare-', dir=bundles))
+                    stage_bundle(built, temporary, layout)
+                    for metadata, _ in runtimes:
+                        verify_runtime(metadata, temporary)
+                    (temporary / '.magicdesk-build').write_text(json.dumps({
+                        'prefix': str(built), 'identity': (built / '.complete').read_text().strip()}) + '\n')
+                write_receipt(temporary, receipt)
+                temporary.chmod(0o755)
+                extension_directory(base)
+                if publish(temporary, link):
+                    previous_bundle, temporary = temporary, None
+                    os.rename(previous_bundle, previous_bundle.with_name(
+                        'retired-' + previous_bundle.name.removeprefix('.prepare-')))
+                temporary = None
+                print('Flatpak Mesa ready: ' + branch)
+            except (OSError, ValueError, KeyError, configparser.Error, subprocess.SubprocessError) as error:
+                # An old build is not silently reused after ABI admission failed.
+                retire(link, bundles)
+                failed.append(str(error))
+            finally:
+                if temporary:
+                    shutil.rmtree(temporary)
+        for link in destination.glob('*'):
+            if link.name not in groups and owned(link):
+                retire(link, bundles)
+        if any(owned(destination / branch) for branch in groups):
+            prepare_environment(base)
+        # Old immutable bundles can still be mounted by running applications.
+        # Keep them; never mutate a library beneath an existing sandbox.
+        if failed:
+            raise ValueError('\n'.join(failed))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--build-sdk', action='store_true',
+                        help='allow a separate Mesa build if the host driver fails runtime ABI admission')
+    parser.add_argument('installations', type=Path, nargs='*', help='Flatpak installation directories')
+    args = parser.parse_args()
+    prefix = Path(CONFIG.read_text().strip()) if CONFIG.is_file() else None
+    if prefix and not prefix.is_absolute():
+        raise ValueError('Mesa prefix must be absolute')
+    if args.installations:
+        bases = args.installations
+    else:
+        bases = [Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'flatpak']
+        if os.geteuid() == 0:
+            bases.append(Path('/var/lib/flatpak'))
+    for base in bases:
+        prepare(base, prefix, build_sdk=args.build_sdk)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, configparser.Error, subprocess.SubprocessError) as error:
+        print('Flatpak Mesa not activated: ' + str(error), file=sys.stderr)
+        sys.exit(1)

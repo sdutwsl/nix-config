@@ -1,0 +1,1049 @@
+Mesa 26.3.1: explicitly selected Zink uses Kopper without a DRM render node.
+Non-DRM EGL devices follow the actual Gallium renderer's acceleration and UUID,
+including surfaceless contexts. Software drivers remain software devices.
+KGSL calibrated timestamps use the kernel timestamp ioctl when available;
+unsupported kernels do not advertise that extension. Queue queries are unchanged.
+GLX loader capabilities follow the effective backend when Kopper is disabled.
+Zink retains GPU rendering with sw_winsys readback presentation when the client
+disables Kopper or the X server lacks DRI3. Direct Vulkan uses GPU readback into
+ordinary X11 pixmaps when DRI3 is absent; Present retains pacing and buffer-release
+events. CPU images do not acquire DMA-BUF synchronization resources.
+Readback requires a presenting winsys; Kopper's loader-less DRI winsys does not
+advertise that callback, so offscreen flushes retain their original no-op behavior.
+Worker queues start on their first submitted job, not empty initialization, so
+driver enumeration/context setup does not prevent a later single-thread sandbox.
+GLThread also defers its thread-local context setup until the first offloaded
+batch. Context queries and inline batches do not need a background thread.
+Explicit worker counts and normal parallel scheduling are retained after startup.
+
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -44,6 +44,7 @@
+
+ /* Define 256MB */
+ #define S_256MB (256 * 1024 * 1024)
++#define UTIL_QUEUE_DEFERRED (1u << 31)
+
+ static void
+ util_queue_kill_threads_locked(struct util_queue *queue, unsigned keep_num_threads);
+@@ -335,6 +336,8 @@
+ {
+    struct thread_input *input =
+       (struct thread_input *) malloc(sizeof(struct thread_input));
++   if (!input)
++      return false;
+    input->queue = queue;
+    input->thread_index = index;
+
+@@ -369,6 +372,11 @@
+
+    unsigned old_num_threads = queue->num_threads;
+
++   if (queue->flags & UTIL_QUEUE_DEFERRED) {
++      queue->num_threads = num_threads;
++      return;
++   }
++
+    if (num_threads == old_num_threads) {
+       return;
+    }
+@@ -410,8 +418,6 @@
+                 unsigned flags,
+                 void *global_data)
+ {
+-   unsigned i;
+-
+    /* Form the thread name from process_name and name, limited to 13
+     * characters. Characters 14-15 are reserved for the thread number.
+     * Character 16 should be 0. Final form: "process:name12"
+@@ -441,7 +447,7 @@
+    }
+
+    queue->create_threads_on_demand = true;
+-   queue->flags = flags;
++   queue->flags = flags | UTIL_QUEUE_DEFERRED;
+    queue->max_threads = num_threads;
+    queue->num_threads = 1;
+    queue->max_jobs = max_jobs;
+@@ -466,20 +472,6 @@
+    if (!queue->threads)
+       goto fail;
+
+-   /* start threads */
+-   for (i = 0; i < queue->num_threads; i++) {
+-      if (!util_queue_create_thread(queue, i)) {
+-         if (i == 0) {
+-            /* no threads created, fail */
+-            goto fail;
+-         } else {
+-            /* at least one thread created, so use it */
+-            queue->num_threads = i;
+-            break;
+-         }
+-      }
+-   }
+-
+    add_to_atexit_list(queue);
+    return true;
+
+@@ -504,6 +496,13 @@
+ {
+    simple_mtx_assert_locked(&queue->finish_lock);
+
++   if (queue->flags & UTIL_QUEUE_DEFERRED) {
++      queue->num_threads = MIN2(queue->num_threads, keep_num_threads);
++      if (!queue->num_threads)
++         queue->flags &= ~UTIL_QUEUE_DEFERRED;
++      return;
++   }
++
+    /* Signal all threads to terminate. */
+    if (keep_num_threads >= queue->num_threads) {
+       return;
+@@ -568,6 +567,19 @@
+
+    if (!locked)
+       mtx_lock(&queue->lock);
++   if (queue->flags & UTIL_QUEUE_DEFERRED) {
++      unsigned wanted = queue->num_threads;
++      queue->flags &= ~UTIL_QUEUE_DEFERRED;
++      queue->num_threads = 0;
++      util_queue_adjust_num_threads_locked(queue, wanted);
++      if (!queue->num_threads) {
++         /* add_job has no error return: never drop work or leave an unsignalled
++          * fence when the first worker cannot be started.
++          */
++         fprintf(stderr, "Mesa: could not start worker queue %s\n", queue->name);
++         abort();
++      }
++   }
+    if (queue->num_threads == 0) {
+       if (!locked)
+          mtx_unlock(&queue->lock);
+@@ -714,7 +726,7 @@
+    mtx_lock(&queue->lock);
+
+    /* The number of threads can be changed to 0, e.g. by the atexit handler. */
+-   if (!queue->num_threads) {
++   if (!queue->num_threads || (queue->flags & UTIL_QUEUE_DEFERRED)) {
+       mtx_unlock(&queue->lock);
+       simple_mtx_unlock(&queue->finish_lock);
+       return;
+@@ -753,7 +765,7 @@
+ util_queue_get_thread_time_nano(struct util_queue *queue, unsigned thread_index)
+ {
+    /* Allow some flexibility by not raising an error. */
+-   if (thread_index >= queue->num_threads)
++   if (thread_index >= queue->num_threads || (queue->flags & UTIL_QUEUE_DEFERRED))
+       return 0;
+
+    return util_thread_get_time_nano(queue->threads[thread_index]);
+
+--- a/src/mesa/main/glthread.c
++++ b/src/mesa/main/glthread.c
+@@ -163,7 +163,7 @@
+ {
+    struct glthread_state *glthread = &ctx->GLThread;
+
+-   if (!glthread->thread_sched_enabled)
++   if (!glthread->thread_sched_enabled || !glthread->worker_started)
+       return;
+
+    /* Apply our thread scheduling policy for better multithreading
+@@ -250,7 +250,19 @@
+
+    _mesa_glthread_enable(ctx);
+
+-   /* Execute the thread initialization function in the thread. */
++   glthread->thread_sched_enabled = ctx->pipe->set_context_param &&
++                                    util_thread_scheduler_enabled();
++   util_thread_scheduler_init_state(&glthread->thread_sched_state);
++}
++
++static void
++glthread_start_worker(struct gl_context *ctx)
++{
++   struct glthread_state *glthread = &ctx->GLThread;
++   /* Only an offloaded batch needs a background context. Inline execution
++    * in _mesa_glthread_finish uses the caller's current context instead.
++    */
++   glthread->worker_started = true;
+    struct util_queue_fence fence;
+    util_queue_fence_init(&fence);
+    util_queue_add_job(&glthread->queue, ctx, &fence,
+@@ -258,9 +270,6 @@
+    util_queue_fence_wait(&fence);
+    util_queue_fence_destroy(&fence);
+
+-   glthread->thread_sched_enabled = ctx->pipe->set_context_param &&
+-                                    util_thread_scheduler_enabled();
+-   util_thread_scheduler_init_state(&glthread->thread_sched_state);
+    glthread_apply_thread_sched_policy(ctx, true);
+ }
+
+@@ -368,7 +377,10 @@
+    if (!glthread->used)
+       return; /* the batch is empty */
+
+-   glthread_apply_thread_sched_policy(ctx, false);
++   if (!glthread->worker_started)
++      glthread_start_worker(ctx);
++   else
++      glthread_apply_thread_sched_policy(ctx, false);
+    glthread_finalize_batch(glthread, &glthread->stats.num_offloaded_items);
+
+    struct glthread_batch *next = glthread->next_batch;
+@@ -398,7 +410,7 @@
+     * dri interface entrypoints), in which case we don't need to actually
+     * synchronize against ourself.
+     */
+-   if (u_thread_is_self(glthread->queue.threads[0]))
++   if (glthread->worker_started && u_thread_is_self(glthread->queue.threads[0]))
+       return;
+
+    struct glthread_batch *last = &glthread->batches[glthread->last];
+--- a/src/mesa/main/glthread.h
++++ b/src/mesa/main/glthread.h
+@@ -206,6 +206,7 @@
+    /** Whether GLThread is enabled. */
+    bool enabled;
+    bool inside_begin_end;
++   bool worker_started;
+    bool thread_sched_enabled;
+
+    /** Display lists. */
+
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -620,6 +620,12 @@
+
+    /* this is only relevant if zink bits are set */
+    glx_driver &= (GLX_DRIVER_ZINK_INFER | GLX_DRIVER_ZINK_YES);
++   /* Without DRI3, use the frontend's readback presentation, not Vulkan WSI. */
++   if (glx_driver && !kopper_disable) {
++      int opcode, event, error;
++      kopper_disable = !XQueryExtension(priv->dpy, "DRI3", &opcode, &event, &error);
++   }
++
+    const char *driver = glx_driver && !kopper_disable ? "zink" : "swrast";
+
+    psc = calloc(1, sizeof *psc);
+@@ -628,7 +634,7 @@
+    psc->kopper = !strcmp(driver, "zink");
+    psc->base.driverName = strdup(driver);
+
+-   if (glx_driver)
++   if (psc->kopper)
+       loader_funcs = &loader_funcs_noshm;
+ #ifdef HAVE_SYS_SHM_H
+    else if (!x11_xcb_display_supports_xshm(XGetXCBConnection(priv->dpy), &xshm_opcode))
+@@ -636,7 +642,7 @@
+ #endif
+    else
+       loader_funcs = &loader_funcs_shm;
+-   priv->driver = glx_driver ? GLX_DRIVER_ZINK_YES : GLX_DRIVER_SW;
++   priv->driver = psc->kopper ? GLX_DRIVER_ZINK_YES : GLX_DRIVER_SW;
+
+    if (!dri_screen_init(&psc->base, priv, screen, -1, loader_funcs, driver_name_is_inferred)) {
+       if (!glx_driver || !driver_name_is_inferred)
+@@ -650,7 +656,7 @@
+    psp->createDrawable = driswCreateDrawable;
+    psp->swapBuffers = driswSwapBuffers;
+
+-   if (!glx_driver)
++   if (!psc->kopper)
+       psp->copySubBuffer = drisw_copy_sub_buffer;
+
+    if (psc->kopper) {
+
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -3338,7 +3338,7 @@
+ EGLBoolean
+ dri2_initialize_wayland(_EGLDisplay *disp)
+ {
+-   if (disp->Options.ForceSoftware)
++   if (disp->Options.ForceSoftware || disp->Options.Zink)
+       return dri2_initialize_wayland_swrast(disp);
+    else
+       return dri2_initialize_wayland_drm(disp);
+
+--- a/src/egl/main/egldevice.h
++++ b/src/egl/main/egldevice.h
+@@ -60,6 +60,9 @@
+ _EGLDevice *
+ _eglFindDevice(int fd, bool software);
+
++_EGLDevice *
++_eglFindNonDrmDevice(const unsigned char uuid[16]);
++
+ enum _egl_device_extension {
+    _EGL_DEVICE_SOFTWARE,
+    _EGL_DEVICE_DRM,
+
+--- a/src/egl/main/egldevice.c
++++ b/src/egl/main/egldevice.c
+@@ -79,8 +79,8 @@
+       dev_list = dev_list->Next;
+
+ #ifdef HAVE_LIBDRM
+-      assert(_eglDeviceSupports(dev, _EGL_DEVICE_DRM));
+-      drmFreeDevice(&dev->device);
++      if (dev->device)
++         drmFreeDevice(&dev->device);
+ #endif
+       free(dev->device_info.vendor_name);
+       free(dev->device_info.renderer_name);
+@@ -115,6 +115,32 @@
+    .EXT_device_type = EGL_TRUE,
+ };
+
++/* A render-capable driver can have a physical device without a DRM node.
++ * Retain its real UUID for identity; do not advertise unavailable DRM APIs.
++ */
++_EGLDevice *
++_eglFindNonDrmDevice(const unsigned char uuid[16])
++{
++   simple_mtx_lock(_eglGlobal.Mutex);
++   _EGLDevice *dev = _eglGlobal.DeviceList;
++   while (dev->Next) {
++      dev = dev->Next;
++      if (!dev->MESA_device_software && !dev->EXT_device_drm &&
++          !memcmp(dev->device_info.device_uuid, uuid, EGL_UUID_SIZE)) {
++         simple_mtx_unlock(_eglGlobal.Mutex);
++         return dev;
++      }
++   }
++   dev->Next = calloc(1, sizeof(*dev));
++   dev = dev->Next;
++   if (dev) {
++      memcpy(dev->device_info.device_uuid, uuid, EGL_UUID_SIZE);
++      dev->extensions = "";
++   }
++   simple_mtx_unlock(_eglGlobal.Mutex);
++   return dev;
++}
++
+ #ifdef HAVE_LIBDRM
+ extern const _EGLDriver _eglDriver;
+ /*
+@@ -145,8 +171,8 @@
+    while (dev->Next) {
+       dev = dev->Next;
+
+-      assert(_eglDeviceSupports(dev, _EGL_DEVICE_DRM));
+-      if (drmDevicesEqual(device, dev->device) != 0)
++      if (_eglDeviceSupports(dev, _EGL_DEVICE_DRM) &&
++          drmDevicesEqual(device, dev->device) != 0)
+          return 1;
+    }
+
+@@ -351,10 +377,8 @@
+ {
+ #ifdef HAVE_LIBDRM
+    drmDevicePtr device = _eglDeviceDrm(dev);
+-   /* Software device does not have render node. */
+-   const char *render_node =
+-      _eglDeviceSupports(dev, _EGL_DEVICE_SOFTWARE) ?
+-      "" : device->nodes[DRM_NODE_RENDER];
++   /* Software and non-DRM devices do not have a render node. */
++   const char *render_node = device ? device->nodes[DRM_NODE_RENDER] : "";
+ #endif
+
+    switch (name) {
+@@ -457,6 +481,11 @@
+    assert(_eglDeviceSupports(dev, _EGL_DEVICE_SOFTWARE));
+    count++;
+
++   for (_EGLDevice *other = dev->Next; other; other = other->Next) {
++      if (!_eglDeviceSupports(other, _EGL_DEVICE_DRM))
++         count++;
++   }
++
+ #ifdef HAVE_LIBDRM
+    drmDevicePtr devices[64];
+    int num_devs, ret;
+
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -850,6 +850,21 @@
+    _EGLDevice *dev;
+    int render_fd;
+
++   /* A Gallium screen can use a non-DRM device even with a swrast loader. */
++   if (dri2_dpy->fd_render_gpu < 0 && dri2_dpy->dri_screen_render_gpu) {
++      struct pipe_screen *screen = dri2_dpy->dri_screen_render_gpu->base.screen;
++      dev = NULL;
++      if (!screen->caps.accelerated) {
++         dev = _eglFindDevice(-1, true);
++      } else if (screen->get_device_uuid) {
++         unsigned char uuid[16];
++         screen->get_device_uuid(screen, (char *)uuid);
++         dev = _eglFindNonDrmDevice(uuid);
++      }
++      disp->Device = dev;
++      return dev != NULL;
++   }
++
+    /* If we're not software, we need a DRM node FD */
+    assert(software || dri2_dpy->fd_render_gpu >= 0);
+
+--- a/src/egl/drivers/dri2/platform_surfaceless.c
++++ b/src/egl/drivers/dri2/platform_surfaceless.c
+@@ -343,17 +343,10 @@
+ surfaceless_probe_device_sw(_EGLDisplay *disp)
+ {
+    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+-   struct _egl_device *device = _eglFindDevice(dri2_dpy->fd_render_gpu, true);
++   _EGLDevice *requested_device = disp->Device;
+
+    dri2_dpy->fd_render_gpu = -1;
+
+-   if (_eglHasAttrib(disp, EGL_DEVICE_EXT) && disp->Device != device) {
+-      return false;
+-   }
+-
+-   disp->Device = device;
+-   assert(disp->Device);
+-
+    dri2_dpy->driver_name = strdup(disp->Options.Zink ? "zink" : "swrast");
+    if (!dri2_dpy->driver_name)
+       return false;
+@@ -374,6 +367,14 @@
+       return false;
+    }
+
++   if (!dri2_setup_device(disp, true))
++      return false;
++
++   if (_eglHasAttrib(disp, EGL_DEVICE_EXT) && disp->Device != requested_device) {
++      disp->Device = requested_device;
++      return false;
++   }
++
+    return true;
+ }
+
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -129,6 +129,7 @@
+    VkResult (*device_init)(struct tu_device *dev);
+    void (*device_finish)(struct tu_device *dev);
+    int (*device_get_gpu_timestamp)(struct tu_device *dev, uint64_t *ts);
++   bool (*can_query_gpu_timestamp)(const struct tu_physical_device *dev);
+    int (*device_get_suspend_count)(struct tu_device *dev, uint64_t *suspend_count);
+    VkResult (*device_check_status)(struct tu_device *dev);
+    int (*submitqueue_new)(struct tu_device *dev, struct tu_queue *queue);
+
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -39,6 +39,7 @@
+ #include "tu_descriptor_set.h"
+ #include "tu_dynamic_rendering.h"
+ #include "tu_image.h"
++#include "tu_knl.h"
+ #include "tu_pass.h"
+ #include "tu_query_pool.h"
+ #include "tu_queue.h"
+@@ -206,6 +207,9 @@
+                       struct vk_device_extension_table *ext)
+ {
+    bool has_gralloc = vk_android_get_ugralloc() != NULL;
++   bool has_calibrated_timestamps = device->info->props.has_persistent_counter &&
++      (!device->instance->knl->can_query_gpu_timestamp ||
++       device->instance->knl->can_query_gpu_timestamp(device));
+    /* device->has_raytracing contains the value of the SW fuse. If the
+     * device doesn't have a fuse (i.e. a740), we have to ignore it because
+     * kgsl returns false. If it does have a fuse, enable raytracing if the
+@@ -221,7 +225,7 @@
+       .KHR_acceleration_structure = has_raytracing,
+       .KHR_bind_memory2 = true,
+       .KHR_buffer_device_address = true,
+-      .KHR_calibrated_timestamps = device->info->props.has_persistent_counter,
++      .KHR_calibrated_timestamps = has_calibrated_timestamps,
+       .KHR_compute_shader_derivatives = true,
+       .KHR_copy_commands2 = true,
+       .KHR_create_renderpass2 = true,
+@@ -319,7 +323,7 @@
+       .EXT_attachment_feedback_loop_dynamic_state = true,
+       .EXT_attachment_feedback_loop_layout = true,
+       .EXT_border_color_swizzle = true,
+-      .EXT_calibrated_timestamps = device->info->props.has_persistent_counter,
++      .EXT_calibrated_timestamps = has_calibrated_timestamps,
+       .EXT_color_write_enable = true,
+       .EXT_conditional_rendering = true,
+       .EXT_conservative_rasterization = device->info->chip >= 7,
+
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -1813,10 +1813,28 @@
+ }
+
+ static int
++kgsl_read_gpu_timestamp(int fd, uint64_t *ts)
++{
++   uint32_t domain = KGSL_CALIBRATED_TIME_DOMAIN_DEVICE;
++   struct kgsl_read_calibrated_timestamps request = {
++      .sources = (uintptr_t)&domain,
++      .ts = (uintptr_t)ts,
++      .count = 1,
++   };
++   return safe_ioctl(fd, IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS, &request);
++}
++
++static bool
++kgsl_can_query_gpu_timestamp(const struct tu_physical_device *dev)
++{
++   uint64_t timestamp;
++   return kgsl_read_gpu_timestamp(dev->local_fd, &timestamp) == 0;
++}
++
++static int
+ kgsl_device_get_gpu_timestamp(struct tu_device *dev, uint64_t *ts)
+ {
+-   UNREACHABLE("");
+-   return 0;
++   return kgsl_read_gpu_timestamp(dev->fd, ts);
+ }
+
+ static int
+@@ -1864,6 +1882,7 @@
+       .device_init = kgsl_device_init,
+       .device_finish = kgsl_device_finish,
+       .device_get_gpu_timestamp = kgsl_device_get_gpu_timestamp,
++      .can_query_gpu_timestamp = kgsl_can_query_gpu_timestamp,
+       .device_get_suspend_count = kgsl_device_get_suspend_count,
+       .device_check_status = kgsl_device_check_status,
+       .submitqueue_new = kgsl_submitqueue_new,
+@@ -1898,10 +1917,7 @@
+ VkResult
+ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+ {
+-   if (instance->vk.enabled_extensions.KHR_display) {
+-      return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+-                       "I can't KHR_display");
+-   }
++   /* KGSL is render-only; display WSI enumerates no displays. */
+
+    struct tu_physical_device *device = static_cast<struct tu_physical_device *>(
+       vk_zalloc(&instance->vk.alloc, sizeof(*device), 8,
+
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -34,6 +34,9 @@
+ #include "zink_public.h"
+ #include "zink_query.h"
+ #include "zink_resource.h"
++#include "frontend/sw_winsys.h"
++#include "util/u_inlines.h"
++#include "util/u_surface.h"
+ #include "zink_state.h"
+ #include "nir_to_spirv/nir_to_spirv.h" // for SPIRV_VERSION
+
+@@ -91,6 +94,7 @@
+
+ #ifdef HAVE_LIBDRM
+ #include "drm-uapi/dma-buf.h"
++#include "util/dmabuf_completion.h"
+ #include <xf86drm.h>
+ #endif
+
+@@ -1972,6 +1976,45 @@
+ }
+
+ static void
++zink_present_readback(struct zink_screen *screen, struct pipe_context *pipe,
++                      struct pipe_resource *pres, unsigned level, unsigned layer,
++                      void *drawable, unsigned nboxes, struct pipe_box *boxes)
++{
++   struct sw_winsys *ws = screen->winsys;
++   struct zink_resource *res = zink_resource(pres);
++   if (!ws || !ws->displaytarget_display || !(pres->bind & PIPE_BIND_DISPLAY_TARGET))
++      return;
++
++   if (res->sw_dt && res->sw_level != level) {
++      ws->displaytarget_destroy(ws, res->sw_dt);
++      res->sw_dt = NULL;
++   }
++   unsigned width = u_minify(pres->width0, level);
++   unsigned height = u_minify(pres->height0, level);
++   if (!res->sw_dt) {
++      res->sw_dt = ws->displaytarget_create(ws, pres->bind, pres->format,
++                                           width, height, 64, NULL, &res->sw_stride);
++      res->sw_level = level;
++      if (!res->sw_dt)
++         return;
++   }
++   struct pipe_transfer *transfer = NULL;
++   void *pixels = pipe_texture_map(pipe, pres, level, layer, PIPE_MAP_READ,
++                                  0, 0, width, height, &transfer);
++   if (!pixels)
++      return;
++   void *output = ws->displaytarget_map(ws, res->sw_dt, PIPE_MAP_WRITE);
++   if (output) {
++      util_copy_rect(output, pres->format, res->sw_stride, 0, 0, width, height,
++                     pixels, transfer->stride, 0, 0);
++      ws->displaytarget_unmap(ws, res->sw_dt);
++   }
++   pipe_texture_unmap(pipe, transfer);
++   if (output)
++      ws->displaytarget_display(ws, res->sw_dt, drawable, nboxes, boxes);
++}
++
++static void
+ zink_flush_frontbuffer(struct pipe_screen *pscreen,
+                        struct pipe_context *pctx,
+                        struct pipe_resource *pres,
+@@ -1984,9 +2027,12 @@
+    struct zink_resource *res = zink_resource(pres);
+    struct zink_context *ctx = zink_context(pctx);
+
+-   /* if the surface is no longer a swapchain, this is a no-op */
+-   if (!zink_is_swapchain(res))
++   /* A non-Kopper frontend owns presentation; Vulkan still renders the image. */
++   if (!zink_is_swapchain(res)) {
++      zink_present_readback(screen, pctx, pres, level, layer,
++                            winsys_drawable_handle, nboxes, sub_box);
+       return;
++   }
+
+    ctx = zink_tc_context_unwrap(pctx);
+
+@@ -2566,7 +2612,7 @@
+       return VK_NULL_HANDLE;
+    }
+
+-   int ret = drmIoctl(fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &export);
++   int ret = mesa_dmabuf_export_sync_file(fd, &export);
+    close(fd);
+    if (ret) {
+       if (errno == ENOTTY || errno == EBADF || errno == ENOSYS) {
+@@ -2622,7 +2668,7 @@
+          .flags = write ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ,
+          .fd = sync_file_fd,
+       };
+-      int ioctl_ret = drmIoctl(fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import);
++      int ioctl_ret = mesa_dmabuf_import_sync_file(fd, &import);
+       if (ioctl_ret) {
+          if (errno == ENOTTY || errno == EBADF || errno == ENOSYS) {
+             assert(!"how did this fail?");
+@@ -3964,9 +4010,10 @@
+    struct zink_screen *ret = zink_internal_create_screen(config, -1, -1, 0);
+    if (ret) {
+       ret->drm_fd = -1;
++      ret->winsys = winsys;
+    }
+
+-   return &ret->base;
++   return ret ? &ret->base : NULL;
+ }
+
+ static inline int
+
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1328,6 +1328,8 @@
+ /* "gfx" includes mesh here */
+ struct zink_resource {
+    struct threaded_resource base;
++   struct sw_displaytarget *sw_dt;
++   unsigned sw_stride, sw_level;
+
+    enum pipe_format internal_format:16;
+    bool is_sparse;
+@@ -1434,6 +1436,8 @@
+ struct zink_screen {
+    struct pipe_screen base;
+
++   struct sw_winsys *winsys;
++
+    const char *vendor_name;
+    const char *device_name;
+
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -47,6 +47,7 @@
+ #include "util/u_upload_mgr.h"
+ #include "util/os_file.h"
+ #include "frontend/winsys_handle.h"
++#include "frontend/sw_winsys.h"
+
+ #if !defined(__APPLE__)
+ #define ZINK_USE_DMABUF
+@@ -262,6 +263,9 @@
+    /* prevent double-free when unrefing internal surfaces */
+    res->base.b.reference.count = 999;
+
++   if (res->sw_dt)
++      screen->winsys->displaytarget_destroy(screen->winsys, res->sw_dt);
++
+ #ifdef HAVE_LIBDRM
+    if (res->ro_scanout)
+       renderonly_scanout_destroy(res->ro_scanout, screen->ro);
+
+--- a/src/gallium/winsys/sw/dri/dri_sw_winsys.c
++++ b/src/gallium/winsys/sw/dri/dri_sw_winsys.c
+@@ -425,7 +425,8 @@
+    ws->base.displaytarget_map = dri_sw_displaytarget_map;
+    ws->base.displaytarget_unmap = dri_sw_displaytarget_unmap;
+
+-   ws->base.displaytarget_display = dri_sw_displaytarget_display;
++   /* Kopper supplies no readback loader; its offscreen flushes cannot present. */
++   ws->base.displaytarget_display = lf ? dri_sw_displaytarget_display : NULL;
+
+    return &ws->base;
+ }
+
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -407,18 +407,6 @@
+    vk_free(&wsi_dev->instance_alloc, conn);
+ }
+
+-static bool
+-wsi_x11_check_for_dri3(struct wsi_x11_connection *wsi_conn)
+-{
+-   if (wsi_conn->has_dri3)
+-      return true;
+-   if (!wsi_conn->is_proprietary_x11) {
+-      mesa_logi("vulkan: No DRI3 support detected - required for presentation\n"
+-                "Note: you can probably enable DRI3 in your Xorg config\n");
+-   }
+-   return false;
+-}
+-
+ /**
+  * Get internal struct representing an xcb_connection_t.
+  *
+@@ -643,10 +631,8 @@
+    if (!wsi_conn)
+       return false;
+
+-   if (!wsi_device->sw) {
+-      if (!wsi_x11_check_for_dri3(wsi_conn))
+-         return false;
+-   }
++   if (!wsi_device->sw && !wsi_conn->has_dri3 && !wsi_conn->has_present)
++      return false;
+
+    if (!visual_supported(connection_get_visualtype(connection, visual_id)))
+       return false;
+@@ -718,11 +704,9 @@
+    if (!wsi_conn)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+-   if (!wsi_device->sw) {
+-      if (!wsi_x11_check_for_dri3(wsi_conn)) {
+-         *pSupported = false;
+-         return VK_SUCCESS;
+-      }
++   if (!wsi_device->sw && !wsi_conn->has_dri3 && !wsi_conn->has_present) {
++      *pSupported = false;
++      return VK_SUCCESS;
+    }
+
+    if (!visual_supported(get_visualtype_for_window(conn, window, NULL, NULL))) {
+@@ -1260,6 +1244,8 @@
+
+ struct x11_swapchain {
+    struct wsi_swapchain                        base;
++   bool                                       cpu_present;
++   bool                                       has_present;
+
+    bool                                         has_dri3_modifiers;
+    bool                                         has_mit_shm;
+@@ -1799,7 +1785,8 @@
+        !wsi_device->x11.ignore_suboptimal)
+       options |= XCB_PRESENT_OPTION_SUBOPTIMAL;
+
+-   xshmfence_reset(image->shm_fence);
++   if (image->shm_fence)
++      xshmfence_reset(image->shm_fence);
+
+    if (!chain->base.image_info.explicit_sync) {
+       ++chain->sent_image_count;
+@@ -1865,17 +1852,21 @@
+ }
+ #endif
+ /**
+- * Send image to X server unaccelerated (software drivers).
++ * Upload a CPU-readable image without a DRI3 buffer import.
+  */
+ static VkResult
+-x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
++x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index,
++                      uint64_t target_msc, VkPresentModeKHR present_mode)
+ {
+    assert(!chain->base.image_info.explicit_sync);
+    struct x11_image *image = &chain->images[image_index];
++   xcb_drawable_t drawable = image->pixmap ? image->pixmap : chain->window;
+
+    /* Begin querying this before submitting the frame for improved async performance.
+     * In this _sw() mode we're expecting network round-trip delay, not just UNIX socket delay. */
+-   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
++   xcb_get_geometry_cookie_t geom_cookie = {0};
++   if (!image->pixmap)
++      geom_cookie = xcb_get_geometry(chain->conn, chain->window);
+
+    xcb_void_cookie_t cookie;
+    void *myptr = image->base.cpu_map;
+@@ -1890,7 +1881,7 @@
+          const uint8_t *data = (const uint8_t*)myptr + (rect.y * stride_b) + (rect.x * 4);
+          for (int j = 0; j < rect.height; j++) {
+             cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
+-                                   chain->window, chain->gc,
++                                   drawable, chain->gc,
+                                    rect.width,
+                                    1,
+                                    rect.x, rect.y + j,
+@@ -1903,7 +1894,7 @@
+       }
+    } else if (size < max_req_len) {
+       cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
+-                             chain->window,
++                             drawable,
+                              chain->gc,
+                              image->base.row_pitches[0] / 4,
+                              chain->extent.height,
+@@ -1918,7 +1909,7 @@
+       while (y_todo) {
+          int this_lines = MIN2(num_lines, y_todo);
+          cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
+-                                chain->window,
++                                drawable,
+                                 chain->gc,
+                                 image->base.row_pitches[0] / 4,
+                                 this_lines,
+@@ -1931,6 +1922,12 @@
+       }
+    }
+
++   if (image->pixmap) {
++#ifdef HAVE_X11_DRM
++      return x11_present_to_x11_dri3(chain, image_index, target_msc, present_mode);
++#endif
++   }
++
+    xcb_flush(chain->conn);
+
+    /* We don't have queued present here.
+@@ -2098,8 +2095,8 @@
+    x11_capture_trace(chain);
+
+    VkResult result;
+-   if (chain->base.wsi->sw && !chain->has_mit_shm)
+-      result = x11_present_to_x11_sw(chain, image_index);
++   if (chain->cpu_present && !chain->has_mit_shm)
++      result = x11_present_to_x11_sw(chain, image_index, target_msc, present_mode);
+    else
+ #ifdef HAVE_X11_DRM
+       result = x11_present_to_x11_dri3(chain, image_index, target_msc, present_mode);
+@@ -2546,7 +2543,7 @@
+
+       /* Not necessary to block when we have explicit sync */
+       bool need_fence_wait =
+-            x11_needs_wait_for_fences(chain->base.wsi, wsi_conn, present_mode) &&
++            (chain->cpu_present || x11_needs_wait_for_fences(chain->base.wsi, wsi_conn, present_mode)) &&
+             !chain->base.image_info.explicit_sync;
+
+       bool need_timing_fence_wait = x11_swapchain_present_timing_is_out_of_order_completion(
+@@ -2651,7 +2648,7 @@
+       return result;
+
+    image->update_region = None;
+-   if (chain->base.wsi->sw && !chain->has_mit_shm)
++   if (chain->cpu_present && !chain->has_mit_shm && !chain->has_present)
+       return VK_SUCCESS;
+
+ #ifdef HAVE_X11_DRM
+@@ -2662,7 +2659,22 @@
+    image->update_region = xcb_generate_id(chain->conn);
+    xcb_xfixes_create_region(chain->conn, image->update_region, 0, NULL);
+
+-   if (chain->base.wsi->sw) {
++   if (chain->cpu_present && !chain->has_mit_shm) {
++      image->pixmap = xcb_generate_id(chain->conn);
++      cookie = xcb_create_pixmap_checked(chain->conn, chain->depth,
++                                          image->pixmap, chain->window,
++                                          image->base.row_pitches[0] / 4,
++                                          pCreateInfo->imageExtent.height);
++      error = xcb_request_check(chain->conn, cookie);
++      if (error) {
++         free(error);
++         goto fail_image;
++      }
++      /* Present's IDLE event releases this ordinary pixmap; no DRI3 fence. */
++      return VK_SUCCESS;
++   }
++
++   if (chain->cpu_present) {
+       image->shmseg = xcb_generate_id(chain->conn);
+
+       xcb_shm_attach(chain->conn,
+@@ -2790,6 +2802,7 @@
+    xcb_discard_reply(chain->conn, cookie.sequence);
+
+ fail_image:
++   xcb_xfixes_destroy_region(chain->conn, image->update_region);
+    wsi_destroy_image(&chain->base, &image->base);
+
+ #else
+@@ -2804,11 +2817,14 @@
+                  struct x11_image *image)
+ {
+    xcb_void_cookie_t cookie;
+-   if (!chain->base.wsi->sw || chain->has_mit_shm) {
++   if (image->pixmap) {
+ #ifdef HAVE_X11_DRM
+-      cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
+-      xcb_discard_reply(chain->conn, cookie.sequence);
+-      xshmfence_unmap_shm(image->shm_fence);
++      if (image->sync_fence) {
++         cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
++         xcb_discard_reply(chain->conn, cookie.sequence);
++      }
++      if (image->shm_fence)
++         xshmfence_unmap_shm(image->shm_fence);
+ #endif
+
+       cookie = xcb_free_pixmap(chain->conn, image->pixmap);
+@@ -2937,7 +2953,7 @@
+ {
+    const struct wsi_device *wsi_device = chain->base.wsi;
+
+-   if (wsi_device->sw || !use_modifiers(wsi_device))
++   if (chain->cpu_present || !use_modifiers(wsi_device))
+       return false;
+
+    struct wsi_drm_image_params drm_image_params;
+@@ -3225,7 +3241,9 @@
+    struct wsi_base_image_params *image_params = NULL;
+    struct wsi_cpu_image_params cpu_image_params;
+    uint64_t *modifiers[2] = {NULL, NULL};
+-   if (wsi_device->sw) {
++   /* CPU presentation does not change the rendering device or other surfaces. */
++   chain->cpu_present = wsi_device->sw || !wsi_conn->has_dri3;
++   if (chain->cpu_present) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+          .alloc_shm = wsi_conn->has_mit_shm ? &alloc_shm : NULL,
+@@ -3296,6 +3314,9 @@
+    chain->status = VK_SUCCESS;
+    chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
+    chain->has_mit_shm = wsi_conn->has_mit_shm;
++#ifdef HAVE_X11_DRM
++   chain->has_present = wsi_conn->has_present;
++#endif
+    chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
+    chain->has_reliable_msc = !wsi_conn->is_xwayland;
+
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -36,6 +36,7 @@
+ #include "drm-uapi/drm_fourcc.h"
+ #include "drm-uapi/dma-buf.h"
+ #include "util/libsync.h"
++#include "util/dmabuf_completion.h"
+
+ #include <errno.h>
+ #include <time.h>
+@@ -51,7 +52,7 @@
+       .flags = DMA_BUF_SYNC_RW,
+       .fd = -1,
+    };
+-   int ret = drmIoctl(dma_buf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &export);
++   int ret = mesa_dmabuf_export_sync_file(dma_buf_fd, &export);
+    if (ret) {
+       if (errno == ENOTTY || errno == EBADF || errno == ENOSYS) {
+          return VK_ERROR_FEATURE_NOT_PRESENT;
+@@ -73,7 +74,7 @@
+       .flags = DMA_BUF_SYNC_RW,
+       .fd = sync_file_fd,
+    };
+-   int ret = drmIoctl(dma_buf_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import);
++   int ret = mesa_dmabuf_import_sync_file(dma_buf_fd, &import);
+    if (ret) {
+       if (errno == ENOTTY || errno == EBADF || errno == ENOSYS) {
+          return VK_ERROR_FEATURE_NOT_PRESENT;
+@@ -367,6 +368,9 @@
+ VkResult
+ wsi_drm_init_swapchain_implicit_sync(struct wsi_swapchain *chain)
+ {
++   if (chain->image_info.image_type != WSI_IMAGE_TYPE_DRM)
++      return VK_SUCCESS;
++
+    /* We don't need implicit sync if explicit sync is available through the
+     * window system protocol.
+     */
+--- /dev/null
++++ b/src/util/dmabuf_completion.h
+@@ -0,0 +1,69 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * Implicit sharing without the Linux 6.0 sync-file bridge. Producers finish
++ * their actual work before handing storage to another owner. Consumers either
++ * publish their read fence or retain the protocol lease through completion.
++ * Poll observes already published reservations, never unpublished GPU work.
++ */
++#ifndef MESA_DMABUF_COMPLETION_H
++#define MESA_DMABUF_COMPLETION_H
++
++#include "drm-uapi/dma-buf.h"
++#include <xf86drm.h>
++#include <errno.h>
++#include <poll.h>
++#include <stdint.h>
++#include <sys/ioctl.h>
++
++static inline int
++mesa_dmabuf_wait(int fd, short events)
++{
++   struct pollfd ready = { .fd = fd, .events = events };
++   int result;
++   /* EVENT_WAIT: actual reservation or sync_file completion; application GPU
++    * recovery remains responsible for a hung device, not a fabricated fence. */
++   do result = poll(&ready, 1, -1); while (result < 0 && errno == EINTR);
++   if (result > 0 && (ready.revents & events) &&
++       !(ready.revents & (POLLERR | POLLHUP | POLLNVAL)))
++      return 0;
++   if (result >= 0)
++      errno = EIO;
++   return -1;
++}
++
++static inline int
++mesa_dmabuf_validate(int fd)
++{
++   /* Invalid flags are rejected before the exporter's cache/access hooks. */
++   struct dma_buf_sync invalid = { .flags = UINT64_MAX };
++   return drmIoctl(fd, DMA_BUF_IOCTL_SYNC, &invalid) == -1 && errno == EINVAL ? 0 : -1;
++}
++
++static inline int
++mesa_dmabuf_export_sync_file(int fd, struct dma_buf_export_sync_file *sync)
++{
++   int result = drmIoctl(fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, sync);
++   if (!result || (errno != ENOTTY && errno != ENOSYS))
++      return result;
++   if (mesa_dmabuf_validate(fd))
++      return -1;
++   result = mesa_dmabuf_wait(fd, sync->flags & DMA_BUF_SYNC_WRITE ? POLLOUT : POLLIN);
++   if (!result)
++      sync->fd = -1; /* Vulkan's already-complete SYNC_FD, not a dummy fence. */
++   return result;
++}
++
++static inline int
++mesa_dmabuf_import_sync_file(int fd, struct dma_buf_import_sync_file *sync)
++{
++   if (sync->fd < 0)
++      return 0;
++   int result = drmIoctl(fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, sync);
++   if (!result || (errno != ENOTTY && errno != ENOSYS))
++      return result;
++   if (mesa_dmabuf_validate(fd))
++      return -1;
++   return mesa_dmabuf_wait(sync->fd, POLLIN);
++}
++#endif
