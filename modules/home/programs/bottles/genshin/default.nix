@@ -2,7 +2,8 @@
 let
   tools = "${config.xdg.dataHome}/yuanshen-bottles";
   launcher = pkgs.writeShellScriptBin "genshin" ''
-    export PATH="${pkgs.icoutils}/bin:$PATH"
+    export PATH="${pkgs.icoutils}/bin:${pkgs.python3}/bin:$PATH"
+    export GENSHIN_SETUP="${./setup.py}"
     ${builtins.readFile ./launch.sh}
   '';
 in

@@ -29,6 +29,11 @@ elif [[ "$exe" == "$launcher" ]] && ! grep -Fqx "executable: $launcher" "$profil
   "$cli" umu set-executable --game "$name" --executable "$launcher"
 fi
 
+if [[ ${1:-} == --setup && -n "$profile" ]]; then
+  id=$(basename "$(dirname "$profile")")
+  python3 "${GENSHIN_SETUP:-$(dirname "$0")/setup.py}" "$data/bottles/umu/prefixes/$id"
+fi
+
 if [[ -f "$game" && ! -s "$tools/yuanshen.png" ]]; then
   icon=$(mktemp)
   trap 'rm -f "$icon"' EXIT
@@ -39,6 +44,9 @@ if [[ -f "$game" && ! -s "$tools/yuanshen.png" ]]; then
 fi
 
 if [[ ${1:-} != --setup ]]; then
+  if [[ "$exe" == "$launcher" ]]; then
+    export QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough
+  fi
   cd "${exe%/*}"
   exec "$cli" umu run --game "$name" --executable "$exe"
 fi
