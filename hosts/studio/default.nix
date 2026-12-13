@@ -21,6 +21,19 @@
   boot.loader.efi.canTouchEfiVariables = false;
   networking.hostName = "studio";
 
+  fileSystems =
+    let
+      windowsVolume = uuid: extraOptions: {
+        device = "/dev/disk/by-uuid/${uuid}";
+        fsType = "ntfs3";
+        options = [ "rw" "nofail" "uid=1000" "gid=100" "umask=0022" "x-systemd.automount" ] ++ extraOptions;
+      };
+    in
+    {
+      "/sdcard/c" = windowsVolume "8EC25B98C3917B7A" [ "force" ];
+      "/sdcard/f" = windowsVolume "4C20FE5302CF3DB5" [ ];
+    };
+
   # Enable networking
   networking.networkmanager.enable = true;
   networking.networkmanager.wifi.powersave = false;
