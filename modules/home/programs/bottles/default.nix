@@ -30,7 +30,7 @@ in
     exec = "${gakumas}/bin/gakumas";
     icon = "${tools}/gakumas.png";
     categories = [ "Game" ];
-    keywords = [ "Gakumas" "学園アイドルマスター" "学マス" "DMM" ];
+    settings.Keywords = "Gakumas;学園アイドルマスター;学マス;DMM;";
     terminal = false;
   };
   xdg.desktopEntries.dmmgameplayer-uri = {
