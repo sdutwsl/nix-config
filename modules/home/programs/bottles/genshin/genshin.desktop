@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Genshin Impact（原神）
+GenericName=米哈游启动器
+Exec=@tools@/launch
+Icon=@tools@/yuanshen.png
+Terminal=false
+Categories=Game;RolePlaying;
+Keywords=原神;Yuanshen;Genshin;Bottles;米哈游;
+StartupNotify=false
+StartupWMClass=steam_app_genshin
+Actions=Direct;Configure;
+
+[Desktop Action Direct]
+Name=直接启动原神
+Exec=@tools@/launch --direct
+
+[Desktop Action Configure]
+Name=打开 Bottles
+Exec=@tools@/bottles/bin/bottles

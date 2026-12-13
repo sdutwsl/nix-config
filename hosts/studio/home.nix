@@ -18,7 +18,6 @@
     subversion
     ripgrep
     fd
-    # bottles
     # discord
     fastfetch
     unzip
@@ -131,6 +130,7 @@
     ../../profiles/home/desktop.nix
     ../../profiles/home/development.nix
     ../../modules/home/programs/qq.nix
+    ../../modules/home/programs/bottles/genshin
     ../../modules/home/programs/distrobox
     ../../modules/home/desktop/plasma
     ../../modules/home/desktop/plasma/no-auto-sleep.nix
