@@ -16,7 +16,7 @@ def replace(path, content):
 
 def set_dpi(registry, dpi):
     reg = registry.read_bytes()
-    desktop = rb"(?m)^\[Control Panel\\\\Desktop\]\n(?:#time=[^\n]*\n)?"
+    desktop = rb"(?m)^\[Control Panel\\\\Desktop\](?: [0-9]+)?\n(?:#time=[^\n]*\n)?"
     value = b'"LogPixels"=dword:%08x\n' % dpi
     section = re.search(desktop, reg)
     if not section:
@@ -28,7 +28,7 @@ def set_dpi(registry, dpi):
     # Qt 5 otherwise rounds the 2.5 desktop scale to an integer.
     policy = b'"QT_SCALE_FACTOR_ROUNDING_POLICY"="PassThrough"\n'
     if b'"QT_SCALE_FACTOR_ROUNDING_POLICY"=' not in result:
-        result = re.sub(rb"(?m)^\[Environment\]\n(?:#time=[^\n]*\n)?",
+        result = re.sub(rb"(?m)^\[Environment\](?: [0-9]+)?\n(?:#time=[^\n]*\n)?",
                         lambda m: m[0] + policy, result, count=1)
     if result != reg:
         replace(registry, result)
