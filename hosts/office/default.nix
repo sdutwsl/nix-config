@@ -140,6 +140,8 @@
     enable = true;
     tunnels."f70186d0-babc-4df2-85d9-fb989bda27cb" = {
       credentialsFile = config.age.secrets.local-mcp-tunnel.path;
+      # QUIC (UDP 7844) to the edge keeps timing out here; TCP works.
+      protocol = "http2";
       ingress."mcp.sdutwsl.moe" = "http://localhost:18765";
       default = "http_status:404";
     };
