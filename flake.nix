@@ -73,6 +73,10 @@
       url = "git+ssh://git@github.com/sdutwsl/SoundRed.git";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    cliport = {
+      url = "github:sdutwsl/Cliport";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs = inputs@{ nixpkgs, home-manager, ... }:

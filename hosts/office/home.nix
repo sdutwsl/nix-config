@@ -8,6 +8,7 @@
   home.packages = with pkgs; [
     home-manager
     inputs.soundred.packages.${pkgs.stdenv.hostPlatform.system}.default
+    inputs.cliport.packages.${pkgs.stdenv.hostPlatform.system}.gui
 
     qqmusic
     google-chrome
