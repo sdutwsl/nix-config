@@ -145,6 +145,7 @@
     ../../modules/home/desktop/gtk
     ../../modules/home/development/python.nix
     ../../modules/home/development/node.nix
+    ../../modules/home/games/totono.nix
     ../../modules/home/security/pass.nix
     # ../../modules/home/desktop/dunst
     ../../modules/home/desktop/copyq
