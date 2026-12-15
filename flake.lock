@@ -375,11 +375,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1793178877,
-        "narHash": "sha256-iZnF1qPYOmBVlt5z3LU5Etm6oHderCsq67rGkWBvIcI=",
+        "lastModified": 1797313413,
+        "narHash": "sha256-l3O0GtjJXaJSqshu+X6Z1y2Wsgb/V6hw24gQL/0+wJg=",
         "owner": "sdutwsl",
         "repo": "Muralop",
-        "rev": "fecf44107252c9a616d1df5469ad17b315eeee40",
+        "rev": "9a2c308b24bfc5fec7bd7a5eafb9753e9d505a83",
         "type": "github"
       },
       "original": {
