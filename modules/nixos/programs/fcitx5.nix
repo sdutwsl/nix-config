@@ -73,6 +73,7 @@ in
     type = "fcitx5";
     package = lib.mkForce fcitx5Package;
 
+    fcitx5.waylandFrontend = true;
     fcitx5.addons = with unstable; [
       qt6Packages.fcitx5-configtool
       qt6Packages.fcitx5-chinese-addons
@@ -81,6 +82,16 @@ in
     ]
     # office, gala, and studio use Sogou (programs/sogoupinyin.nix) instead of Rime.
     ++ lib.optional (!builtins.elem config.networking.hostName [ "office" "gala" "studio" ]) unstable.fcitx5-rime;
+  };
+
+  # Set the Plasma session default in user profiles so it applies only after login.
+  home-manager.sharedModules = lib.optional config.services.desktopManager.plasma6.enable {
+    home.packages = [
+      (pkgs.writeTextDir "etc/xdg/kwinrc" ''
+        [Wayland]
+        InputMethod=/run/current-system/sw/share/applications/fcitx5-wayland-launcher.desktop
+      '')
+    ];
   };
 
   environment.systemPackages = [
