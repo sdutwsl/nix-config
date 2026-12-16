@@ -663,11 +663,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796365109,
-        "narHash": "sha256-nEtlK2L3l/sopTY4CHucMga2XjRbN5jdfcxUqstCegE=",
+        "lastModified": 1797388257,
+        "narHash": "sha256-PTXWO+gA4rRS1iNcH3fHfwvI6U7yuOxDoveLvrpNfXo=",
         "ref": "refs/heads/main",
-        "rev": "2e518d9a316deb6509b71e06dd67a5b28c7d038f",
-        "revCount": 10,
+        "rev": "9c1937495117ba4e43d79611567cb0e2a32f86a8",
+        "revCount": 11,
         "type": "git",
         "url": "ssh://git@github.com/sdutwsl/private-nix-config.git"
       },
