@@ -1,13 +1,7 @@
 { inputs, pkgs, ... }:
-let
-  unstable = import inputs.nixpkgs {
-    system = pkgs.stdenv.hostPlatform.system;
-    config.allowUnfree = true;
-  };
-in
 {
   home.packages = [
-    (pkgs.antigravity-cli or unstable.antigravity-cli)
+    inputs.agy-nix.packages.${pkgs.stdenv.hostPlatform.system}.default
   ];
   home.file.".gemini/GEMINI.md".source = ./agent-instructions.md;
 }

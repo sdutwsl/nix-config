@@ -65,6 +65,10 @@
 
     codex-cli-nix.url = "github:sadjow/codex-cli-nix";
     nix-claude-code.url = "github:ryoppippi/nix-claude-code";
+    agy-nix = {
+      url = "github:mastratisi/agy-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     muralop = {
       url = "github:sdutwsl/Muralop";
       inputs.nixpkgs.follows = "nixpkgs";
