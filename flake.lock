@@ -393,6 +393,26 @@
         "type": "github"
       }
     },
+    "linuxqq-wayland-fix": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797926196,
+        "narHash": "sha256-Kv9grR5rL3iJtzXJ3ePLA4Vm1lYcOhIzyy8naJRUZZQ=",
+        "owner": "SHORiN-KiWATA",
+        "repo": "linuxqq-wayland-fix",
+        "rev": "baa5fdbc1b66e869741fe5307e026797c0c91a4e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "SHORiN-KiWATA",
+        "repo": "linuxqq-wayland-fix",
+        "type": "github"
+      }
+    },
     "local-mcp": {
       "flake": false,
       "locked": {
@@ -748,6 +768,7 @@
         "daeuniverse": "daeuniverse",
         "home-manager": "home-manager",
         "home-manager-stable": "home-manager-stable",
+        "linuxqq-wayland-fix": "linuxqq-wayland-fix",
         "local-mcp": "local-mcp",
         "muralop": "muralop",
         "nix-claude-code": "nix-claude-code",
