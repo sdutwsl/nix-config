@@ -27,6 +27,55 @@
   boot.kernel.sysctl = {
     # if you use ipv4, this is all you need
     "net.ipv4.conf.all.forwarding" = true;
+    # 内核崩溃后自动重启（默认 0 = 永远停住）
+    "kernel.panic" = 10;
+    "kernel.panic_on_oops" = 1;
+    "kernel.hardlockup_panic" = 1;
+    "kernel.softlockup_panic" = 1;
+  };
+
+  # 整机卡死（systemd 停止喂狗）时由硬件看门狗复位
+  systemd.settings.Manager.RuntimeWatchdogSec = "60s";
+
+  # ShiJi SSD 卡死时内核还活着，看门狗不会触发，所以每 5 秒看一次内核的磁盘计数（不读写盘）：
+  # 有请求在等却一个都没完成，累计 2 分钟就重启；盘掉线或 ext4 新增错误则立即重启。
+  # 循环只用 bash 内建命令，不依赖已卡死的盘；用 panic 重启是为了把内核日志留在 pstore。
+  systemd.services.disk-guard = {
+    description = "Reboot when the system disk hangs";
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      Restart = "always";
+      OOMScoreAdjust = -1000;
+    };
+    script = ''
+      dev=$(basename "$(readlink -f /dev/disk/by-id/ata-ShiJi_1TB_AA000000000000001545)")
+      disk=/sys/block/$dev
+      ext4=/sys/fs/ext4/''${dev}2/errors_count
+      read -r base < "$ext4"
+      stuck=0 last=0
+      exec 3<> <(:)
+      while :; do
+        read -rt 5 -u 3 || true
+        state=missing err=$base s=()
+        read -r state < "$disk/device/state" || true
+        read -r err < "$ext4" || true
+        read -ra s < "$disk/stat" || true
+        # 已完成的 读+写+discard+flush；s[8] 是未完成的请求数
+        n=$(( s[0] + s[4] + s[11] + s[15] ))
+        if (( s[8] > 0 && n == last )); then
+          stuck=$(( stuck + 5 ))
+        elif (( stuck > 0 )); then
+          stuck=$(( stuck - 1 ))
+        fi
+        last=$n
+        if (( stuck >= 120 || err > base )) || [ "$state" != running ]; then
+          echo "<0>disk-guard: $dev state=$state stuck=''${stuck}s ext4_errors=$err, rebooting" > /dev/kmsg
+          echo s > /proc/sysrq-trigger
+          read -rt 5 -u 3 || true
+          echo c > /proc/sysrq-trigger
+        fi
+      done
+    '';
   };
 
   # Compressed in-RAM swap instead of a swapfile on the SSD.
