@@ -37,41 +37,40 @@
   # 整机卡死（systemd 停止喂狗）时由硬件看门狗复位
   systemd.settings.Manager.RuntimeWatchdogSec = "60s";
 
-  # ShiJi SSD 卡死时内核还活着，看门狗不会触发，所以每 5 秒看一次内核的磁盘计数（不读写盘）：
-  # 有请求在等却一个都没完成，累计 2 分钟就重启；盘掉线或 ext4 新增错误则立即重启。
-  # 循环只用 bash 内建命令，不依赖已卡死的盘；用 panic 重启是为了把内核日志留在 pstore。
+  # ShiJi SSD 卡死时常常时卡时好，systemd 仍会照常喂狗，所以反过来要求定期证明盘可用：
+  # 每 10 秒从盘上直读 4K（不写盘），一轮超过 20 秒算卡顿，累计 180 秒就 panic 重启（日志留在 pstore）；
+  # 完全卡住时没有心跳，由 systemd 重启，systemd 也卡住则由硬件看门狗复位。
+  # 首次读成功后才开始计数，避免探测本身有问题时反复重启。
   systemd.services.disk-guard = {
     description = "Reboot when the system disk hangs";
     wantedBy = [ "multi-user.target" ];
+    unitConfig.FailureAction = "reboot-immediate";
     serviceConfig = {
-      Restart = "always";
+      Type = "notify";
+      NotifyAccess = "all";
+      WatchdogSec = 180;
+      TimeoutAbortSec = 5;
+      TimeoutStopSec = 5;
       OOMScoreAdjust = -1000;
     };
     script = ''
-      dev=$(basename "$(readlink -f /dev/disk/by-id/ata-ShiJi_1TB_AA000000000000001545)")
-      disk=/sys/block/$dev
-      ext4=/sys/fs/ext4/''${dev}2/errors_count
-      read -r base < "$ext4"
-      stuck=0 last=0
-      exec 3<> <(:)
+      disk=/dev/disk/by-id/ata-ShiJi_1TB_AA000000000000001545
+      armed=0 bad=0
+      read -r prev _ < /proc/uptime
       while :; do
-        read -rt 5 -u 3 || true
-        state=missing err=$base s=()
-        read -r state < "$disk/device/state" || true
-        read -r err < "$ext4" || true
-        read -ra s < "$disk/stat" || true
-        # 已完成的 读+写+discard+flush；s[8] 是未完成的请求数
-        n=$(( s[0] + s[4] + s[11] + s[15] ))
-        if (( s[8] > 0 && n == last )); then
-          stuck=$(( stuck + 5 ))
-        elif (( stuck > 0 )); then
-          stuck=$(( stuck - 1 ))
+        ok=0
+        if dd if=$disk of=/dev/null bs=4k count=1 skip=$(( RANDOM * 4096 )) iflag=direct status=none; then ok=1 armed=1; fi
+        systemd-notify --ready WATCHDOG=1 || true
+        sleep 10
+        read -r now _ < /proc/uptime
+        took=$(( ''${now%.*} - ''${prev%.*} )) prev=$now
+        if (( ok && took < 20 )); then
+          bad=$(( bad > 2 ? bad - 2 : 0 ))
+        elif (( armed )); then
+          bad=$(( bad + took ))
         fi
-        last=$n
-        if (( stuck >= 120 || err > base )) || [ "$state" != running ]; then
-          echo "<0>disk-guard: $dev state=$state stuck=''${stuck}s ext4_errors=$err, rebooting" > /dev/kmsg
-          echo s > /proc/sysrq-trigger
-          read -rt 5 -u 3 || true
+        if (( bad >= 180 )); then
+          echo "<0>disk-guard: stalled ''${bad}s, rebooting" > /dev/kmsg
           echo c > /proc/sysrq-trigger
         fi
       done
