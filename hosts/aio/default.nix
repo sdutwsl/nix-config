@@ -216,9 +216,6 @@
   };
 
 
-  # 硬断电会把 PID 文件写坏，kea 读不懂就拒绝启动；单实例由 systemd 保证，启动前直接删掉
-  systemd.services.kea-dhcp4-server.preStart = "rm -f /var/lib/kea/dhcp4.leases.pid";
-
   services.kea = {
     dhcp4 = {
       enable = true;
@@ -231,7 +228,7 @@
         };
         lease-database = {
           name = "/var/lib/kea/dhcp4.leases";
-          persist = true;
+          persist = false;
           type = "memfile";
         };
         renew-timer  = 1000;
