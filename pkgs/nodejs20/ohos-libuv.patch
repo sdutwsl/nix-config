@@ -1,0 +1,79 @@
+diff --git a/deps/uv/src/unix/core.c b/deps/uv/src/unix/core.c
+index 73027cb..1661c6e 100644
+--- a/deps/uv/src/unix/core.c
++++ b/deps/uv/src/unix/core.c
+@@ -1505,8 +1505,56 @@ int uv_os_get_group(uv_group_t* grp, uv_uid_t gid) {
+ }
+ 
+ 
++#ifdef __OHOS__
++/* HarmonyOS has no passwd entry for the user of an app: describe the current
++ * user from $USER, $HOME and $SHELL instead, as Go's os/user does there. */
++static int uv__passwd_from_env(uv_passwd_t* pwd) {
++  const char* name;
++  const char* homedir;
++  const char* shell;
++  size_t name_size;
++  size_t homedir_size;
++  size_t shell_size;
++
++  name = getenv("USER");
++  homedir = getenv("HOME");
++  shell = getenv("SHELL");
++  if (name == NULL || *name == '\0' || homedir == NULL || *homedir == '\0')
++    return UV_ENOENT;
++  if (shell == NULL)
++    shell = "";
++
++  name_size = strlen(name) + 1;
++  homedir_size = strlen(homedir) + 1;
++  shell_size = strlen(shell) + 1;
++  pwd->username = uv__malloc(name_size + homedir_size + shell_size);
++  if (pwd->username == NULL)
++    return UV_ENOMEM;
++
++  memcpy(pwd->username, name, name_size);
++  pwd->homedir = pwd->username + name_size;
++  memcpy(pwd->homedir, homedir, homedir_size);
++  pwd->shell = pwd->homedir + homedir_size;
++  memcpy(pwd->shell, shell, shell_size);
++  pwd->uid = geteuid();
++  pwd->gid = getegid();
++
++  return 0;
++}
++#endif
++
++
+ int uv_os_get_passwd(uv_passwd_t* pwd) {
++#ifdef __OHOS__
++  int r;
++
++  r = uv__getpwuid_r(pwd, geteuid());
++  if (r == UV_ENOENT)
++    r = uv__passwd_from_env(pwd);
++  return r;
++#else
+   return uv__getpwuid_r(pwd, geteuid());
++#endif
+ }
+ 
+ 
+diff --git a/deps/uv/src/unix/fs.c b/deps/uv/src/unix/fs.c
+index 90cb40d..115ef7a 100644
+--- a/deps/uv/src/unix/fs.c
++++ b/deps/uv/src/unix/fs.c
+@@ -1539,6 +1539,13 @@ static int uv__fs_statx(int fd,
+ 
+   rc = uv__statx(dirfd, path, flags, mode, &statxbuf);
+ 
++#ifdef __OHOS__
++  /* HarmonyOS fails statx with AT_EMPTY_PATH on sockets with EBADF, though
++   * fstat works on them, so use fstat for this call. */
++  if (rc == -1 && is_fstat && errno == EBADF)
++    return UV_ENOSYS;
++#endif
++
+   switch (rc) {
+   case 0:
+     break;

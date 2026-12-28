@@ -1,0 +1,91 @@
+{
+  "nodes": {
+    "agenix": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1795823210,
+        "narHash": "sha256-yPlK2RCDORlzdflKxIudPZ1fspEGTvHxrdUl54R1mOk=",
+        "owner": "ryantm",
+        "repo": "agenix",
+        "rev": "60b6a60f2503f93d131b74c2f7f8600dc6ffbb28",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ryantm",
+        "repo": "agenix",
+        "type": "github"
+      }
+    },
+    "home-manager": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798419987,
+        "narHash": "sha256-ttQBtMf7L61Ig9RCFaNFKofcY7lK4FB1799r5gwStQg=",
+        "owner": "nix-ohos",
+        "repo": "home-manager",
+        "rev": "8ac452e173c50bee8ee2e1ccbf0166bd4f2e1ab4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-ohos",
+        "ref": "ohos-26.11",
+        "repo": "home-manager",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1798429551,
+        "narHash": "sha256-9f2lUv7oQ9QB+5iju7MbObCGKZDum2J+sFzIiCwrKa0=",
+        "owner": "nix-ohos",
+        "repo": "nixpkgs",
+        "rev": "e0921d9043e90df4822bab0b066396742ee9a483",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-ohos",
+        "ref": "ohos-26.11",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "privateConfig": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798437418,
+        "narHash": "sha256-+3Hkq7tQ2q0l878OwN/QGFFvyQ6EPrQ4LSdvkrWXWZ8=",
+        "ref": "refs/heads/main",
+        "rev": "a9b8077fd995ccbd99407e8619ebb0b79797c2e1",
+        "revCount": 12,
+        "type": "git",
+        "url": "ssh://git@github.com/sdutwsl/private-nix-config.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@github.com/sdutwsl/private-nix-config.git"
+      }
+    },
+    "root": {
+      "inputs": {
+        "agenix": "agenix",
+        "home-manager": "home-manager",
+        "nixpkgs": "nixpkgs",
+        "privateConfig": "privateConfig"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
