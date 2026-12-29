@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Silver Palace（白银之城）
+GenericName=白银之城启动器
+Exec=@tools@/launch
+Icon=@tools@/silverpalace.png
+Terminal=false
+Categories=Game;RolePlaying;
+Keywords=白银之城;SilverPalace;Silver Palace;Bottles;乐元素;
+StartupNotify=false
+StartupWMClass=steam_app_silverpalace
+Actions=Direct;Configure;
+
+[Desktop Action Direct]
+Name=直接启动白银之城
+Exec=@tools@/launch --direct
+
+[Desktop Action Configure]
+Name=打开 Bottles
+Exec=@tools@/bottles/bin/bottles
