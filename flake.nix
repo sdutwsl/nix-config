@@ -51,6 +51,12 @@
       inputs.nixpkgs.follows = "nixpkgs-stable";
     };
 
+    nixpkgs-ohos.url = "github:nix-ohos/nixpkgs/ohos-26.11";
+    home-manager-ohos = {
+      url = "github:nix-ohos/home-manager/ohos-26.11";
+      inputs.nixpkgs.follows = "nixpkgs-ohos";
+    };
+
     nix-openclaw.url = "github:openclaw/nix-openclaw";
 
     quickshell-config = {
@@ -106,7 +112,26 @@
         extraSpecialArgs = { inherit inputs; };
         modules = [ home ];
       };
-    forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
+    forAllSystems = f: builtins.listToAttrs (map (system: {
+      name = system;
+      value = f system;
+    }) [ "x86_64-linux" "aarch64-linux" ]);
+    ohosPkgs = import inputs.nixpkgs-ohos {
+      system = "aarch64-ohos";
+      config = {
+        allowUnfree = true;
+        permittedInsecurePackages = [
+          "nodejs-slim-20.20.2"
+          "nodejs-20.20.2"
+        ];
+      };
+      overlays = [
+        (import ./pkgs/python310)
+        (import ./pkgs/nodejs20)
+        (import ./pkgs/wkhtmltopdf)
+      ];
+    };
+    kaolaOhos = import "${inputs.privateConfig}/shells/kaola.nix" { pkgs = ohosPkgs; };
     blog = system: import ./shells/blog.nix {
       pkgs = import inputs.nixpkgs {
         inherit system;
@@ -186,6 +211,11 @@
     homeConfigurations = {
       "wsl@openeruler" = mkHome stable "aarch64-linux" ./hosts/openeruler/home.nix;
       "wsl@ali-server" = mkHome stable "x86_64-linux" ./hosts/ali-server/home.nix;
+      "wsl@matebook" = inputs.home-manager-ohos.lib.homeManagerConfiguration {
+        pkgs = ohosPkgs;
+        extraSpecialArgs = { inherit inputs; };
+        modules = [ ./hosts/matebook/home.nix ];
+      };
     };
 
     devShells = forAllSystems (system: {
@@ -193,11 +223,19 @@
       blog = blog system;
       gkmas = gkmas system;
       android = android system;
-    });
+    }) // {
+      aarch64-ohos.kaola = kaolaOhos.shell;
+    };
 
     packages = forAllSystems (system: {
       inherit (inputs.privateConfig.packages.${system})
         kaola-dev kaola-dev-us kaola-test-db;
-    });
+    }) // {
+      aarch64-ohos = {
+        kaola-dev = kaolaOhos.dev;
+        kaola-dev-us = kaolaOhos.devUs;
+        kaola-test-db = kaolaOhos.testDb;
+      };
+    };
   };
 }
