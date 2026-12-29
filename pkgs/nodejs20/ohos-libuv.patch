@@ -77,3 +77,54 @@ index 90cb40d..115ef7a 100644
    switch (rc) {
    case 0:
      break;
+diff --git a/deps/uv/src/unix/thread.c b/deps/uv/src/unix/thread.c
+--- a/deps/uv/src/unix/thread.c
++++ b/deps/uv/src/unix/thread.c
+@@ -205,7 +205,7 @@
+     if (cpumask[i])
+       CPU_SET(i, &cpuset);
+ 
+-#if defined(__ANDROID__)
++#if defined(__ANDROID__) || defined(__OHOS__)
+   if (sched_setaffinity(pthread_gettid_np(*tid), sizeof(cpuset), &cpuset))
+     r = errno;
+   else
+@@ -233,7 +233,7 @@
+     return UV_EINVAL;
+ 
+   CPU_ZERO(&cpuset);
+-#if defined(__ANDROID__)
++#if defined(__ANDROID__) || defined(__OHOS__)
+   if (sched_getaffinity(pthread_gettid_np(*tid), sizeof(cpuset), &cpuset))
+     r = errno;
+   else
+diff --git a/deps/uv/src/unix/poll.c b/deps/uv/src/unix/poll.c
+--- a/deps/uv/src/unix/poll.c
++++ b/deps/uv/src/unix/poll.c
+@@ -59,6 +59,26 @@
+     pevents |= UV_WRITABLE;
+   if (events & UV__POLLRDHUP)
+     pevents |= UV_DISCONNECT;
++#ifdef __OHOS__
++  /* The HarmonyOS kernel never reports EPOLLRDHUP. Take EPOLLHUP as a
++   * disconnect, and peek at a readable stream socket to see whether the peer
++   * has shut down its side. */
++  if ((w->pevents & UV__POLLRDHUP) && !(pevents & UV_DISCONNECT)) {
++    if (events & POLLHUP) {
++      pevents |= UV_DISCONNECT;
++    } else if (events & POLLIN) {
++      int type;
++      socklen_t len;
++      char c;
++
++      len = sizeof(type);
++      if (getsockopt(w->fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 &&
++          type == SOCK_STREAM &&
++          recv(w->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0)
++        pevents |= UV_DISCONNECT;
++    }
++  }
++#endif
+ 
+   handle->poll_cb(handle, 0, pevents);
+ }

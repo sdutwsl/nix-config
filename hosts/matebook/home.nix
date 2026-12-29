@@ -9,10 +9,11 @@ let
   harmonybrew = "/storage/Users/currentUser/.harmonybrew";
   agenixMount = builtins.head config.launchd.agents.activate-agenix.config.ProgramArguments;
   appRun = config.home.sessionVariables.XDG_RUNTIME_DIR;
+  appStorage = "/data/storage/el2/base/files";
 in
 {
   imports = [
-    inputs.privateConfig.homeManagerModules.openErulerWork
+    inputs.privateConfig.homeManagerModules.matebookWork
     inputs.agenix.homeManagerModules.default
   ];
 
@@ -63,6 +64,21 @@ in
     run ${agenixMount}
   '';
 
+  programs.gpg.enable = true;
+  services.gpg-agent = {
+    enable = true;
+    defaultCacheTtl = 86400;
+    maxCacheTtl = 86400;
+    pinentry.package = pkgs.pinentry-curses;
+  };
+
+  home.activation.gnupgHome = lib.hm.dag.entryBetween [ "createGpgHomedir" ] [ "writeBoundary" ] ''
+    if [[ ! -e $HOME/.gnupg && ! -L $HOME/.gnupg ]]; then
+      run mkdir -p -m 700 ${appStorage}/gnupg
+      run ln -s ${appStorage}/gnupg $HOME/.gnupg
+    fi
+  '';
+
   # HiShell tabs run zsh.
   programs.zsh = {
     enable = true;
@@ -100,6 +116,7 @@ in
     enable = true;
     package = pkgs.gitMinimal;
     settings.init.defaultBranch = "main";
+    signing.signByDefault = true;
   };
 
   programs.home-manager.enable = true;

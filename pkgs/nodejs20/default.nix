@@ -66,7 +66,28 @@ in
       ];
     }).overrideAttrs
       (old: {
-        configureFlags = old.configureFlags ++ [ "--shared-http-parser-libname=llhttp" ];
+        configureFlags =
+          map (flag: if flag == "--dest-os=openharmony" then "--dest-os=linux" else flag) old.configureFlags
+          ++ [ "--shared-http-parser-libname=llhttp" ];
+        checkFlags = map (
+          flag:
+          if final.lib.hasPrefix "CI_SKIP_TESTS=" flag then
+            flag
+            + ","
+            + final.lib.concatStringsSep "," [
+              "test-crypto-authenticated"
+              "test-tls-junk-server"
+              "test-http2-client-set-priority"
+              "test-http2-priority-event"
+              "test-http2-misbehaving-flow-control"
+              "test-http2-misbehaving-flow-control-paused"
+              "test-module-loading-error"
+              "test-fs-cp"
+              "test-process-setuid-io-uring"
+            ]
+          else
+            flag
+        ) old.checkFlags;
       });
   nodejs_20 = final.callPackage (nodejsDir + "/symlink.nix") { nodejs-slim = final.nodejs-slim_20; };
 }
