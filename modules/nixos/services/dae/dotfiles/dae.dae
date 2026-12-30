@@ -82,6 +82,7 @@ routing {
 
   # Custom direct domains
   domain(liangxin.xyz) -> direct
+  domain(suffix: 7777699.xyz) -> direct
   domain(suffix: tutunode.com) -> direct
 
   fallback: proxy
