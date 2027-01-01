@@ -19,6 +19,30 @@
   # Bootloader.
   boot.loader.systemd-boot.enable = true;
   boot.loader.efi.canTouchEfiVariables = false;
+  # Windows boots from the ESP on its own disk, which systemd-boot cannot see,
+  # so an EFI shell looks for that ESP and starts the Windows boot manager.
+  boot.loader.systemd-boot = {
+    extraFiles = {
+      "efi/windows/shell.efi" = "${pkgs.edk2-uefi-shell}/shell.efi";
+      "efi/windows/startup.nsh" = pkgs.writeText "startup.nsh" ''
+        @echo -off
+        for %i run (0 31)
+          if exist fs%i:\EFI\Microsoft\Boot\bootmgfw.efi then
+            fs%i:\EFI\Microsoft\Boot\bootmgfw.efi
+          endif
+        endfor
+        echo Windows boot manager not found
+        pause
+        exit
+      '';
+    };
+    extraEntries."windows.conf" = ''
+      title Windows
+      efi /efi/windows/shell.efi
+      options -nointerrupt -nomap -noversion
+      sort-key z_windows
+    '';
+  };
   networking.hostName = "studio";
 
   fileSystems =

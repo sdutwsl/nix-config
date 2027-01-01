@@ -130,7 +130,6 @@
     ../../profiles/home/desktop.nix
     ../../profiles/home/development.nix
     ../../modules/home/programs/qq.nix
-    ../../modules/home/programs/bottles/genshin
     ../../modules/home/programs/bottles/silverpalace
     ../../modules/home/programs/distrobox
     ../../modules/home/programs/bottles
