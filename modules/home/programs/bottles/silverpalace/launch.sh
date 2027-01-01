@@ -2,7 +2,8 @@ set -euo pipefail
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 tools="$data/silverpalace-bottles"
 cli="$tools/bottles/bin/bottles-cli"
-root="${SILVERPALACE_DIR:-$HOME/Games/silver-palace}"
+# Windows and Linux share this copy.
+root="${SILVERPALACE_DIR:-/sdcard/c/Games/silver-palace}"
 launcher_dir="$root/launcher"
 launcher="$launcher_dir/Launcher.exe"
 installer_url="${SILVERPALACE_URL:-https://hestore.happyelements.cn/api/he/download?appId=sdk_launchcn_prod&source=KHNpZ21vYnx8KQ&platform=cn_prod}"
@@ -40,6 +41,15 @@ fi
 
 id=$(basename "$(dirname "$profile")")
 prefix="$data/bottles/umu/prefixes/$id"
+
+# The launcher saves absolute paths. Wine must resolve the Windows one (C:\Games)
+# and the one from the old Linux copy (X:\Games, X: is $HOME) to the shared files.
+for link in "$prefix/drive_c/Games/silver-palace" "$HOME/Games/silver-palace"; do
+  if [[ ! -e "$link" && ! -L "$link" ]]; then
+    mkdir -p "${link%/*}"
+    ln -s "$root" "$link"
+  fi
+done
 
 if [[ ${1:-} == --direct ]]; then
   exe=$(find "$root" "$prefix/drive_c" -maxdepth 6 -name 'SilverPalaceClient-Win64-Shipping.exe' 2>/dev/null | head -n 1 || true)
